@@ -1,14 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Copy, Check, Search, ExternalLink, AlertCircle } from "lucide-react";
+import { Copy, Check, Search, AlertCircle } from "lucide-react";
 import { Header } from "@/components/header";
 import { Footer } from "@/components/footer";
-import {
-  api,
-  type KnowledgeDocSummary,
-  type KnowledgeSource,
-} from "@/lib/api";
+import { api, type KnowledgeDocSummary } from "@/lib/api";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 
@@ -141,7 +137,6 @@ promptmaster mcp --transport streamable-http --port 8001`;
 export default function IntegrationsPage() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [docs, setDocs] = useState<KnowledgeDocSummary[]>([]);
-  const [sources, setSources] = useState<KnowledgeSource[]>([]);
   const [loadingKnowledge, setLoadingKnowledge] = useState(true);
   const [knowledgeError, setKnowledgeError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -152,33 +147,20 @@ export default function IntegrationsPage() {
     const reqId = ++kbReqIdRef.current;
     setLoadingKnowledge(true);
     setKnowledgeError(null);
-    Promise.allSettled([api.listKnowledge(), api.getKnowledgeSources()])
-      .then(([docsRes, srcRes]) => {
+    api
+      .listKnowledge()
+      .then((docsRes) => {
         if (reqId !== kbReqIdRef.current) return;
-        const errors: string[] = [];
-        if (docsRes.status === "fulfilled") {
-          setDocs(docsRes.value.documents);
-        } else {
-          setDocs([]);
-          errors.push(
-            docsRes.reason instanceof Error
-              ? docsRes.reason.message
-              : "Could not load knowledge documents."
-          );
-        }
-        if (srcRes.status === "fulfilled") {
-          setSources(srcRes.value.sources);
-        } else {
-          setSources([]);
-          errors.push(
-            srcRes.reason instanceof Error
-              ? srcRes.reason.message
-              : "Could not load verified sources."
-          );
-        }
-        if (errors.length > 0) {
-          setKnowledgeError(errors.join(" "));
-        }
+        setDocs(docsRes.documents);
+      })
+      .catch((err) => {
+        if (reqId !== kbReqIdRef.current) return;
+        setDocs([]);
+        setKnowledgeError(
+          err instanceof Error
+            ? err.message
+            : "Could not load knowledge documents."
+        );
       })
       .finally(() => {
         if (reqId === kbReqIdRef.current) {
@@ -189,33 +171,20 @@ export default function IntegrationsPage() {
 
   useEffect(() => {
     const reqId = ++kbReqIdRef.current;
-    Promise.allSettled([api.listKnowledge(), api.getKnowledgeSources()])
-      .then(([docsRes, srcRes]) => {
+    api
+      .listKnowledge()
+      .then((docsRes) => {
         if (reqId !== kbReqIdRef.current) return;
-        const errors: string[] = [];
-        if (docsRes.status === "fulfilled") {
-          setDocs(docsRes.value.documents);
-        } else {
-          setDocs([]);
-          errors.push(
-            docsRes.reason instanceof Error
-              ? docsRes.reason.message
-              : "Could not load knowledge documents."
-          );
-        }
-        if (srcRes.status === "fulfilled") {
-          setSources(srcRes.value.sources);
-        } else {
-          setSources([]);
-          errors.push(
-            srcRes.reason instanceof Error
-              ? srcRes.reason.message
-              : "Could not load verified sources."
-          );
-        }
-        if (errors.length > 0) {
-          setKnowledgeError(errors.join(" "));
-        }
+        setDocs(docsRes.documents);
+      })
+      .catch((err) => {
+        if (reqId !== kbReqIdRef.current) return;
+        setDocs([]);
+        setKnowledgeError(
+          err instanceof Error
+            ? err.message
+            : "Could not load knowledge documents."
+        );
       })
       .finally(() => {
         if (reqId === kbReqIdRef.current) {
@@ -646,38 +615,6 @@ export default function IntegrationsPage() {
                 {query.trim()
                   ? `No reference documents matched "${query.trim()}". Try a broader keyword or clear the search.`
                   : "No reference documents are currently available."}
-              </div>
-            )}
-
-            {sources.length > 0 && (
-              <div className="space-y-3 pt-4">
-                <h3 className="text-sm font-bold uppercase tracking-wider text-[#000000]">
-                  Verified primary sources
-                </h3>
-                <ul className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-3 text-sm">
-                  {sources.map((src) => (
-                    <li
-                      key={src.id}
-                      className="flex items-baseline gap-2 min-w-0"
-                    >
-                      <a
-                        href={src.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-[#000000] underline underline-offset-4 hover:bg-[#e9ccff] px-1 -mx-1 rounded truncate inline-flex items-center gap-1.5 font-medium"
-                      >
-                        <span className="truncate">{src.name}</span>
-                        <ExternalLink
-                          className="h-3.5 w-3.5 shrink-0"
-                          aria-hidden="true"
-                        />
-                      </a>
-                      <span className="text-xs font-mono text-[#333333] shrink-0">
-                        {src.last_verified}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
               </div>
             )}
           </div>
