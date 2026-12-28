@@ -9,6 +9,7 @@ import {
   FolderOpen,
   FileText,
   KeyRound,
+  Upload,
 } from "lucide-react";
 import { Header } from "@/components/header";
 import { Footer } from "@/components/footer";
@@ -19,7 +20,6 @@ import {
   CoinSticker,
   CheckSticker,
   McpWalletSticker,
-  QrUploadPattern,
 } from "@/components/slush-graphics";
 import { ToolkitWorkbench } from "@/components/toolkit-workbench";
 
@@ -231,8 +231,10 @@ export default function Home() {
                 href="/dashboard"
                 className="group lg:col-span-7 slush-card-lg bg-[#5c4ade] text-[#ffffff] overflow-hidden grid grid-cols-1 sm:grid-cols-12 transition-transform hover:-translate-y-0.5"
               >
-                <div className="sm:col-span-5 bg-[#ffffff] border-b sm:border-b-0 sm:border-r border-black p-6 sm:p-7 flex flex-col items-center justify-center gap-3">
-                  <QrUploadPattern className="w-36 h-36 sm:w-40 sm:h-40" />
+                <div className="sm:col-span-5 bg-[#ffffff] border-b sm:border-b-0 sm:border-r border-black p-6 sm:p-7 flex flex-col items-center justify-center gap-4">
+                  <div className="w-32 h-32 sm:w-36 sm:h-36 rounded-[28px] border border-black bg-[#dceeff] flex items-center justify-center transition-transform group-hover:scale-105">
+                    <Upload className="h-14 w-14 text-[#000000]" strokeWidth={1.75} aria-hidden="true" />
+                  </div>
                   <span className="inline-flex items-center px-3 py-1 rounded-full border border-black bg-[#55db9c] text-[#000000] text-[0.75rem] font-bold uppercase tracking-[0.04em]">
                     Drag &amp; Drop Ready
                   </span>
@@ -247,7 +249,7 @@ export default function Home() {
                       Upload Files
                     </h3>
                     <p className="text-tier-small text-[#ffffff]/90 max-w-sm">
-                      Store project files once, middle-truncate long filenames cleanly, and ground prompt optimization runs without re-pasting specs.
+                      Upload project files once and ground every prompt rewrite without re-pasting specs.
                     </p>
                   </div>
 
