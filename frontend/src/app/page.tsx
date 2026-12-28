@@ -37,8 +37,8 @@ const SUPPORTED_FORMATS = [
 const FREE_PROVIDERS = [
   "Gemini",
   "OpenRouter",
-  "Groq",
   "Cerebras",
+  "Mistral",
   "Ollama",
 ];
 

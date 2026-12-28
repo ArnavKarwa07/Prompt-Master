@@ -8,7 +8,7 @@ const DEFAULT_ITEMS = [
   "Side-by-Side Compare",
   "14 Ready Templates",
   "Works with MCP & CLI",
-  "Gemini · OpenRouter · Groq · Cerebras · Ollama",
+  "Gemini · OpenRouter · Cerebras · Ollama",
 ];
 
 interface MarqueeStripProps {

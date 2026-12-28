@@ -282,8 +282,8 @@ export function ToolkitWorkbench() {
               />
               <span>
                 {toolkitStatus.llm.configured
-                  ? `${toolkitStatus.llm.provider} · ${toolkitStatus.llm.model}`
-                  : "Instant mode · AI off"}
+                  ? "AI Ready"
+                  : "Instant mode"}
               </span>
             </Link>
           )}

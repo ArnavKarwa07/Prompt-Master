@@ -37,9 +37,12 @@ export const metadata: Metadata = {
   description:
     "Write, lint, evaluate, compare, and test LLM prompts using one shared engine across the web workbench, MCP server, Agent Skill, and CLI.",
   icons: {
-    icon: "/favicon.ico",
+    icon: [
+      { url: "/icon.svg", type: "image/svg+xml" },
+      { url: "/favicon.ico", sizes: "32x32" },
+    ],
     shortcut: "/favicon.ico",
-    apple: "/favicon.ico",
+    apple: "/apple-icon.png",
   },
   openGraph: {
     title: "Prompt Master — Prompt Engineering Toolkit",
@@ -63,9 +66,7 @@ export default function RootLayout({
       lang="en"
       className={`${antonio.variable} ${inter.variable} ${jetbrainsMono.variable}`}
     >
-      <head>
-        <link rel="icon" href="/favicon.ico" />
-      </head>
+      <head />
       <body className="font-sans antialiased min-h-[100svh] bg-[#ffffff] text-[#000000]">
         {gaId && (
           <>

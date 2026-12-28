@@ -164,13 +164,13 @@ export function Header() {
     status === null
       ? "Offline"
       : status.llm.configured
-      ? status.llm.provider
+      ? "AI Ready"
       : "Instant";
   const statusMenuLabel =
     status === null
       ? "Offline"
       : status.llm.configured
-      ? status.llm.provider
+      ? "AI Ready"
       : "Instant mode";
   const statusTitle =
     status === null
