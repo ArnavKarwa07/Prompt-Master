@@ -4,11 +4,25 @@ Deterministic Structured Prompt Constructor.
 Builds a clean, predictable prompt from structured requirements WITHOUT
 requiring an LLM. Optionally accepts LLM refinement when explicitly requested.
 """
+import re
 from typing import Optional
 
 from promptmaster.analysis.linter import lint_prompt
 from promptmaster.core.text_utils import estimate_tokens
 from promptmaster.models.schemas import BuildPromptResult, PromptRequirements
+
+_XML_TAG_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
+
+
+def _safe_xml_tag(name: str) -> str:
+    """Validate or slugify a variable/element name for XML emission."""
+    stripped = name.strip()
+    if _XML_TAG_NAME_RE.match(stripped):
+        return stripped
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", stripped).strip("_.-")
+    if not slug or not (slug[0].isalpha() or slug[0] == "_"):
+        slug = f"var_{slug}" if slug else "var"
+    return slug
 
 
 def _wrap(title: str, tag: str, body: str, style: str) -> str:
@@ -62,11 +76,14 @@ def build_prompt(
             for var in requirements.input_variables
         ]
         if style == "xml":
-            body = "\n".join(
-                f"  <{var}>{{{{{var}}}}}</{var}>" if requirements.include_placeholders else f"  <{var} />"
-                for var in requirements.input_variables
-            )
-            parts.append(f"<inputs>\n{body}\n</inputs>")
+            body_lines: list[str] = []
+            for var in requirements.input_variables:
+                tag = _safe_xml_tag(var)
+                if requirements.include_placeholders:
+                    body_lines.append(f"  <{tag}>{{{{{var}}}}}</{tag}>")
+                else:
+                    body_lines.append(f"  <{tag} />")
+            parts.append(f"<inputs>\n" + "\n".join(body_lines) + "\n</inputs>")
         else:
             parts.append(_wrap("Inputs", "inputs", "\n".join(var_lines), style))
         sections.append("inputs")
@@ -74,14 +91,25 @@ def build_prompt(
     if requirements.tools:
         tool_blocks: list[str] = []
         for tool in requirements.tools:
-            lines = [f"- **{tool.name}**: {tool.description}"]
-            if tool.parameters:
-                lines.append(f"  - Parameters: {tool.parameters}")
-            if tool.when_to_use:
-                lines.append(f"  - When to use: {tool.when_to_use}")
-            if tool.failure_behavior:
-                lines.append(f"  - On failure: {tool.failure_behavior}")
-            tool_blocks.append("\n".join(lines))
+            if style == "xml":
+                t_lines = [f"  <tool name=\"{tool.name}\">", f"    <description>{tool.description}</description>"]
+                if tool.parameters:
+                    t_lines.append(f"    <parameters>{tool.parameters}</parameters>")
+                if tool.when_to_use:
+                    t_lines.append(f"    <when_to_use>{tool.when_to_use}</when_to_use>")
+                if tool.failure_behavior:
+                    t_lines.append(f"    <on_failure>{tool.failure_behavior}</on_failure>")
+                t_lines.append("  </tool>")
+                tool_blocks.append("\n".join(t_lines))
+            else:
+                lines = [f"- **{tool.name}**: {tool.description}"]
+                if tool.parameters:
+                    lines.append(f"  - Parameters: {tool.parameters}")
+                if tool.when_to_use:
+                    lines.append(f"  - When to use: {tool.when_to_use}")
+                if tool.failure_behavior:
+                    lines.append(f"  - On failure: {tool.failure_behavior}")
+                tool_blocks.append("\n".join(lines))
         parts.append(_wrap("Available Tools", "tools", "\n".join(tool_blocks), style))
         sections.append("tools")
 
@@ -98,10 +126,21 @@ def build_prompt(
     if requirements.examples:
         ex_blocks: list[str] = []
         for idx, ex in enumerate(requirements.examples, start=1):
-            block = f"### Example {idx}\nInput:\n{ex.input.strip()}\n\nOutput:\n{ex.output.strip()}"
-            if ex.explanation:
-                block += f"\n\nWhy:\n{ex.explanation.strip()}"
-            ex_blocks.append(block)
+            if style == "xml":
+                e_lines = [
+                    f"  <example id=\"{idx}\">",
+                    f"    <input>{ex.input.strip()}</input>",
+                    f"    <output>{ex.output.strip()}</output>",
+                ]
+                if ex.explanation:
+                    e_lines.append(f"    <explanation>{ex.explanation.strip()}</explanation>")
+                e_lines.append("  </example>")
+                ex_blocks.append("\n".join(e_lines))
+            else:
+                block = f"### Example {idx}\nInput:\n{ex.input.strip()}\n\nOutput:\n{ex.output.strip()}"
+                if ex.explanation:
+                    block += f"\n\nWhy:\n{ex.explanation.strip()}"
+                ex_blocks.append(block)
         parts.append(_wrap("Examples", "examples", "\n\n".join(ex_blocks), style))
         sections.append("examples")
 
@@ -119,7 +158,7 @@ def build_prompt(
     lint = lint_prompt(
         assembled,
         objective=requirements.objective,
-        declared_variables=requirements.input_variables,
+        declared_variables=requirements.input_variables if requirements.include_placeholders else [],
         task_type="tool_use" if requirements.tools else "general",
     )
 

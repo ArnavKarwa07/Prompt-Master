@@ -150,7 +150,7 @@ All commands accept `--json` for automation and return meaningful exit codes (`0
 
 ## Provider Configuration
 
-Prompt Master uses a single OpenAI-compatible HTTP adapter (`POST {LLM_BASE_URL}/chat/completions`) across the core toolkit, MCP server, CLI, and FastAPI backend — including the legacy `/api/v1/prompts/optimize` route (`ChatOpenAI` for Gemini/OpenRouter/Cerebras/Mistral/NVIDIA/Ollama/OpenAI, and `ChatGroq` for Groq).
+Prompt Master uses a single OpenAI-compatible HTTP adapter (`POST {LLM_BASE_URL}/chat/completions`) across the core toolkit, MCP server, CLI, and FastAPI backend — including the legacy `/api/v1/prompts/optimize` route (via `promptmaster.providers` over `httpx`, orchestrated by a standalone LangGraph `StateGraph`). Neither `langchain-openai` nor `langchain-groq` is required.
 
 ### Recommended Free Default: Google Gemini (`gemini-3.5-flash-lite`)
 - Set `GEMINI_API_KEY=<your AIza... key>` from [Google AI Studio](https://aistudio.google.com/apikey) (use the API key, **not** a Google Cloud Project ID).
@@ -180,7 +180,8 @@ Prompt Master uses a single OpenAI-compatible HTTP adapter (`POST {LLM_BASE_URL}
 | `GROQ_API_KEY` | Legacy fallback automatically mapped to `groq` (`openai/gpt-oss-120b` / `openai/gpt-oss-20b`) |
 | `MCP_AUTH_TOKEN` | Optional Bearer token required for remote Streamable HTTP `/mcp` calls |
 
-**Important:** No secrets are ever passed as MCP tool arguments, and `public_summary()` never exposes API keys.
+- `TOGETHER_API_KEY` | `together` preset (`https://api.together.xyz/v1`) — also supported via `LLM_PROVIDER=together`.
+- **Important:** No secrets are ever passed as MCP tool arguments, and `public_summary()` never exposes API keys.
 
 ---
 
@@ -236,7 +237,7 @@ A vector database is **not required** for Prompt Master's core engine, MCP serve
 ## Testing
 
 ```bash
-# Backend core, free-provider config, MCP protocol, CLI, Agent Skill, and API tests (90 passing)
+# Backend core, free-provider config, MCP protocol, CLI, Agent Skill, parity, and API tests (173 passing)
 cd backend
 pip install pytest pytest-asyncio
 pytest -v

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   Copy,
@@ -64,6 +64,8 @@ export default function BuilderPage() {
   );
   const [result, setResult] = useState<BuildPromptResult | null>(null);
   const [copied, setCopied] = useState(false);
+  const reqIdRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -77,6 +79,9 @@ export default function BuilderPage() {
     });
     return () => {
       active = false;
+      reqIdRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
     };
   }, []);
 
@@ -94,6 +99,11 @@ export default function BuilderPage() {
   };
 
   const resetForm = () => {
+    reqIdRef.current += 1;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setIsBuilding(false);
+    setBuildMode(null);
     setObjective("");
     setRole("");
     setAudience("");
@@ -116,31 +126,40 @@ export default function BuilderPage() {
       document.getElementById("b-obj")?.focus();
       return;
     }
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const reqId = ++reqIdRef.current;
+
     setObjectiveError(null);
     setIsBuilding(true);
     setBuildMode(refine ? "llm" : "deterministic");
     try {
-      const res = await api.buildPrompt({
-        requirements: {
-          objective: objective.trim(),
-          role: role.trim() || undefined,
-          task_description: taskDescription.trim() || undefined,
-          background: background.trim() || undefined,
-          audience: audience.trim() || undefined,
-          input_variables: variablesText
-            .split(",")
-            .map((v) => v.trim())
-            .filter(Boolean),
-          constraints: constraintsText
-            .split("\n")
-            .map((c) => c.trim())
-            .filter(Boolean),
-          output_format: outputFormat.trim() || undefined,
-          failure_handling: failureHandling.trim() || undefined,
-          delimiter_style: style,
+      const res = await api.buildPrompt(
+        {
+          requirements: {
+            objective: objective.trim(),
+            role: role.trim() || undefined,
+            task_description: taskDescription.trim() || undefined,
+            background: background.trim() || undefined,
+            audience: audience.trim() || undefined,
+            input_variables: variablesText
+              .split(",")
+              .map((v) => v.trim())
+              .filter(Boolean),
+            constraints: constraintsText
+              .split("\n")
+              .map((c) => c.trim())
+              .filter(Boolean),
+            output_format: outputFormat.trim() || undefined,
+            failure_handling: failureHandling.trim() || undefined,
+            delimiter_style: style,
+          },
+          refine_with_llm: refine,
         },
-        refine_with_llm: refine,
-      });
+        controller.signal
+      );
+      if (reqId !== reqIdRef.current) return;
       setResult(res);
       toast.success(
         refine
@@ -148,10 +167,17 @@ export default function BuilderPage() {
           : "Prompt built and ready."
       );
     } catch (err) {
+      if (reqId !== reqIdRef.current) return;
+      if (err instanceof DOMException && err.name === "AbortError") return;
       toast.error(err instanceof Error ? err.message : "Failed to build prompt");
     } finally {
-      setIsBuilding(false);
-      setBuildMode(null);
+      if (reqId === reqIdRef.current) {
+        setIsBuilding(false);
+        setBuildMode(null);
+      }
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
     }
   };
 

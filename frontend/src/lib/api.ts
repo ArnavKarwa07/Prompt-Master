@@ -8,6 +8,7 @@ const RAW_API_BASE_URL =
 const API_BASE_URL = RAW_API_BASE_URL.replace(/\/+$/, "");
 
 const DEFAULT_TIMEOUT_MS = 15000;
+const RETRY_TIMEOUT_MS = 25000;
 const LONG_TIMEOUT_MS = 60000;
 
 export const SUPPORTED_FILE_ACCEPT =
@@ -128,15 +129,19 @@ class ApiClient {
     this.token = token;
   }
 
-  setTokenRefreshCallback(callback: () => Promise<string | null>) {
+  setTokenRefreshCallback(callback: (() => Promise<string | null>) | null) {
     this.tokenRefreshCallback = callback;
   }
 
   private async refreshToken(): Promise<string | null> {
     if (this.tokenRefreshCallback) {
-      const newToken = await this.tokenRefreshCallback();
-      this.token = newToken;
-      return newToken;
+      try {
+        const newToken = await this.tokenRefreshCallback();
+        this.token = newToken;
+        return newToken;
+      } catch {
+        return null;
+      }
     }
     return this.token;
   }
@@ -220,6 +225,7 @@ class ApiClient {
         : 0;
 
     let lastError: unknown;
+    let timeoutRetriesUsed = 0;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       if (attempt > 0) {
@@ -228,8 +234,13 @@ class ApiClient {
         );
       }
 
+      const attemptTimeoutMs =
+        attempt > 0 && isIdempotent
+          ? Math.max(timeoutMs, RETRY_TIMEOUT_MS)
+          : timeoutMs;
+
       const { signal, didTimeout, cleanup } = this.createRequestSignal(
-        timeoutMs,
+        attemptTimeoutMs,
         options.signal
       );
 
@@ -290,6 +301,18 @@ class ApiClient {
             "Request timed out. Please check your connection and try again."
           );
           lastError = timeoutErr;
+          if (
+            isIdempotent &&
+            timeoutRetriesUsed < 1 &&
+            attempt < maxRetries &&
+            !options.signal?.aborted
+          ) {
+            timeoutRetriesUsed += 1;
+            console.warn(
+              `[API] Request timed out on ${endpoint} (attempt ${attempt + 1}/${maxRetries + 1}), retrying with ${Math.max(timeoutMs, RETRY_TIMEOUT_MS)}ms timeout…`
+            );
+            continue;
+          }
           throw timeoutErr;
         }
 

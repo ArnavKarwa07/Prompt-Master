@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useRef } from "react";
+import { useState, useRef, useEffect } from "react";
 import { useUser } from "@clerk/nextjs";
 import {
   Loader2,
@@ -43,7 +43,32 @@ export function PromptOptimizer({
   const [isUploading, setIsUploading] = useState(false);
   const [result, setResult] = useState<OptimizeResponse | null>(null);
   const headerFileInputRef = useRef<HTMLInputElement>(null);
+  const reqIdRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
   const { isSignedIn, isLoaded } = useUser();
+
+  const prevProjectIdRef = useRef(projectId);
+
+  useEffect(() => {
+    if (prevProjectIdRef.current === projectId) return;
+    prevProjectIdRef.current = projectId;
+    const reqId = ++reqIdRef.current;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    queueMicrotask(() => {
+      if (reqId !== reqIdRef.current) return;
+      setIsLoading(false);
+      setResult(null);
+    });
+  }, [projectId]);
+
+  useEffect(() => {
+    return () => {
+      reqIdRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -70,6 +95,11 @@ export function PromptOptimizer({
       return;
     }
 
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const reqId = ++reqIdRef.current;
+
     setIsLoading(true);
     setResult(null);
 
@@ -81,7 +111,8 @@ export function PromptOptimizer({
         project_id: projectId || null,
       };
 
-      const response = await api.optimizePrompt(request);
+      const response = await api.optimizePrompt(request, controller.signal);
+      if (reqId !== reqIdRef.current) return;
       setResult(response);
       onResult?.(response);
 
@@ -91,6 +122,8 @@ export function PromptOptimizer({
         toast.success("Prompt optimized successfully!");
       }
     } catch (err) {
+      if (reqId !== reqIdRef.current) return;
+      if (err instanceof DOMException && err.name === "AbortError") return;
       console.error("[PromptOptimizer] Error:", err);
       toast.error(
         err instanceof Error
@@ -98,11 +131,20 @@ export function PromptOptimizer({
           : "We couldn't optimize that prompt. Please try again."
       );
     } finally {
-      setIsLoading(false);
+      if (reqId === reqIdRef.current) {
+        setIsLoading(false);
+      }
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
     }
   };
 
   const handleClear = () => {
+    reqIdRef.current += 1;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setIsLoading(false);
     setPrompt("");
     setGoal("");
     setGoalError(null);
@@ -190,7 +232,7 @@ export function PromptOptimizer({
                 <button
                   type="button"
                   onClick={triggerHeaderUpload}
-                  disabled={(isLoaded && !isSignedIn) || isUploading}
+                  disabled={!isLoaded || !isSignedIn || isUploading}
                   title={
                     !isSignedIn
                       ? "Sign in to upload context files"
@@ -247,7 +289,7 @@ export function PromptOptimizer({
                   disabled={isLoading}
                   aria-invalid={goalError ? true : undefined}
                   aria-describedby={goalError ? "optimizer-goal-error" : undefined}
-                  className="slush-field w-full min-h-[44px] rounded-full border border-black bg-white px-4 py-2.5 text-base text-black placeholder:text-black/45 focus-visible:outline-2 focus-visible:outline-black focus-visible:outline-offset-2 disabled:opacity-60"
+                  className="slush-field w-full min-h-[44px] rounded-full border border-black bg-white px-4 py-2.5 text-base text-black focus-visible:outline-2 focus-visible:outline-black focus-visible:outline-offset-2 disabled:opacity-60"
                 />
                 {goalError && (
                   <p
@@ -290,7 +332,7 @@ export function PromptOptimizer({
                   aria-describedby={
                     promptError ? "optimizer-prompt-error" : "optimizer-prompt-hint"
                   }
-                  className="slush-field w-full min-h-44 rounded-[22px] border border-black bg-white px-4 py-3 text-base text-black placeholder:text-black/45 resize-y focus-visible:outline-2 focus-visible:outline-black focus-visible:outline-offset-2 disabled:opacity-60"
+                  className="slush-field w-full min-h-44 rounded-[22px] border border-black bg-white px-4 py-3 text-base text-black resize-y focus-visible:outline-2 focus-visible:outline-black focus-visible:outline-offset-2 disabled:opacity-60"
                 />
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <p

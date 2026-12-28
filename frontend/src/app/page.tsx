@@ -175,7 +175,7 @@ export default function Home() {
         <section
           id="workbench"
           aria-labelledby="workbench-heading"
-          className="scroll-mt-24 bg-[#ffffff] border-b border-black py-12 sm:py-16 lg:py-20"
+          className="scroll-mt-36 lg:scroll-mt-24 bg-[#ffffff] border-b border-black py-12 sm:py-16 lg:py-20"
         >
           <div className="page-container space-y-6 sm:space-y-8">
             <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">

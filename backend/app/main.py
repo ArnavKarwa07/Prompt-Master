@@ -51,6 +51,13 @@ async def lifespan(app: FastAPI):
             "CORS_ORIGINS includes localhost/127.0.0.1 while DEBUG=false; "
             "restrict CORS_ORIGINS to production domains before deploying publicly."
         )
+    if cfg.is_clerk_configured and (
+        not cfg.clerk_issuer or not cfg.clerk_authorized_parties_list
+    ):
+        logger.warning(
+            "Clerk authentication is configured without CLERK_ISSUER and/or CLERK_AUTHORIZED_PARTIES; "
+            "set both in production to enforce strict issuer and azp verification."
+        )
     if not cfg.is_supabase_configured:
         logger.warning("Supabase is not configured; authenticated project/history features are disabled.")
     if not cfg.is_embedding_configured:
@@ -59,6 +66,20 @@ async def lifespan(app: FastAPI):
     yield
 
     logger.info("Prompt Master API shutting down")
+    try:
+        from app.services.embeddings import EmbeddingService
+
+        await EmbeddingService.close_shared_clients()
+    except Exception as exc:
+        logger.warning("Failed closing embedding HTTP clients (%s)", type(exc).__name__)
+    try:
+        from promptmaster.providers.openai_compat import close_shared_clients
+
+        await close_shared_clients()
+    except ImportError:
+        pass
+    except Exception as exc:
+        logger.warning("Failed closing LLM HTTP clients (%s)", type(exc).__name__)
 
 
 app = FastAPI(
@@ -86,6 +107,18 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     )
 
 
+# CORS (configured via CORS_ORIGINS env var)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins_list,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["Retry-After"],
+)
+
+
+# Registered after CORSMiddleware so it executes outermost (LIFO in Starlette).
 @app.middleware("http")
 async def health_check_middleware(request: Request, call_next):
     """Allow unrestricted read-only access to public informational endpoints."""
@@ -107,16 +140,6 @@ async def health_check_middleware(request: Request, call_next):
             return response
 
     return await call_next(request)
-
-
-# CORS (configured via CORS_ORIGINS env var)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origins_list,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 # API routers
 app.include_router(toolkit_router, prefix="/api/v1")

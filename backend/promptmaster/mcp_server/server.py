@@ -7,7 +7,10 @@ Static tools/resources/prompts work with ZERO LLM API credentials.
 """
 import hmac
 import json
+import logging
 from typing import Any, Literal, Optional
+
+logger = logging.getLogger(__name__)
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -45,7 +48,7 @@ SERVER_INSTRUCTIONS = """Prompt Master is an LLM Engineering Toolkit exposing de
 
 Guidelines for using this server:
 - Deterministic tools (require NO LLM key and incur NO token cost): lint_prompt, build_prompt (refine_with_llm=false), list_prompt_templates, render_prompt_template, search_knowledge, compare_prompts (without test_cases), evaluate_prompt (use_model=false).
-- Model-dependent tools (require LLM_PROVIDER / LLM_API_KEY / LLM_MODEL or GROQ_API_KEY; may incur API cost): improve_prompt, evaluate_prompt (use_model=true), run_prompt_tests, compare_prompts (with test_cases), build_prompt (refine_with_llm=true).
+- Model-dependent tools (require GEMINI_API_KEY [default gemini-3.5-flash-lite], OPENROUTER_API_KEY, GROQ_API_KEY, CEREBRAS_API_KEY, MISTRAL_API_KEY, NVIDIA_API_KEY, local Ollama, or explicit LLM_PROVIDER / LLM_API_KEY / LLM_MODEL; may incur API cost): improve_prompt, evaluate_prompt (use_model=true), run_prompt_tests, compare_prompts (with test_cases), build_prompt (refine_with_llm=true).
 - Recommended workflows:
   1. Prompt review: lint_prompt -> evaluate_prompt -> improve_prompt -> lint_prompt
   2. Prompt creation: build_prompt -> lint_prompt
@@ -60,6 +63,12 @@ _READ_ONLY_LOCAL = ToolAnnotations(
     open_world_hint=False,
 )
 _MODEL_CALL_ANNOTATION = ToolAnnotations(
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=False,
+    open_world_hint=True,
+)
+_BUILD_PROMPT_ANNOTATION = ToolAnnotations(
     read_only_hint=True,
     destructive_hint=False,
     idempotent_hint=False,
@@ -106,6 +115,8 @@ def create_mcp_server() -> MCPServer:
     ) -> dict[str, Any]:
         try:
             _check_input_length(prompt, "prompt")
+            if objective:
+                _check_input_length(objective, "objective")
             if context_text:
                 _check_input_length(context_text, "context_text")
             report = core_lint_prompt(
@@ -127,7 +138,7 @@ def create_mcp_server() -> MCPServer:
             "tools, constraints, output format, examples, success/failure criteria). Deterministic when "
             "refine_with_llm=false (default); optional LLM refinement requires configured provider credentials."
         ),
-        annotations=_READ_ONLY_LOCAL,
+        annotations=_BUILD_PROMPT_ANNOTATION,
         structured_output=True,
     )
     async def tool_build_prompt(
@@ -148,6 +159,32 @@ def create_mcp_server() -> MCPServer:
         refine_with_llm: bool = False,
     ) -> dict[str, Any]:
         try:
+            for field_name, val in (
+                ("objective", objective),
+                ("task_description", task_description),
+                ("role", role),
+                ("background", background),
+                ("audience", audience),
+                ("output_format", output_format),
+                ("failure_handling", failure_handling),
+                ("target_environment", target_environment),
+            ):
+                if val:
+                    _check_input_length(val, field_name)
+            for item in constraints or []:
+                _check_input_length(item, "constraints")
+            for item in success_criteria or []:
+                _check_input_length(item, "success_criteria")
+            for ex in examples or []:
+                if isinstance(ex, dict):
+                    for k in ("input", "output", "explanation"):
+                        if isinstance(ex.get(k), str):
+                            _check_input_length(ex[k], f"examples.{k}")
+            for t in tools or []:
+                if isinstance(t, dict):
+                    for k in ("name", "description", "parameters", "when_to_use", "failure_behavior"):
+                        if isinstance(t.get(k), str):
+                            _check_input_length(t[k], f"tools.{k}")
             reqs = PromptRequirements(
                 objective=objective,
                 task_description=task_description,
@@ -193,6 +230,12 @@ def create_mcp_server() -> MCPServer:
     ) -> dict[str, Any]:
         try:
             _check_input_length(prompt, "prompt")
+            if objective:
+                _check_input_length(objective, "objective")
+            if context_text:
+                _check_input_length(context_text, "context_text")
+            for c in constraints_to_preserve or []:
+                _check_input_length(c, "constraints_to_preserve")
             result = await core_improve_prompt(
                 prompt=prompt,
                 objective=objective,
@@ -231,6 +274,10 @@ def create_mcp_server() -> MCPServer:
     ) -> dict[str, Any]:
         try:
             _check_input_length(prompt, "prompt")
+            if objective:
+                _check_input_length(objective, "objective")
+            if context_text:
+                _check_input_length(context_text, "context_text")
             parsed_rubric = RubricDefinition(**custom_rubric) if custom_rubric else None
             result = await core_evaluate_prompt(
                 prompt=prompt,
@@ -267,8 +314,23 @@ def create_mcp_server() -> MCPServer:
         max_tokens: Optional[int] = None,
     ) -> dict[str, Any]:
         try:
+            _check_input_length(objective, "objective")
+            if len(candidates) > 10:
+                raise ValueError("Maximum 10 candidates allowed per compare_prompts call.")
             parsed_candidates = [PromptCandidate(**c) for c in candidates]
+            for c in parsed_candidates:
+                _check_input_length(c.prompt, f"candidate[{c.label}].prompt")
             parsed_cases = [TestCase(**tc) for tc in test_cases] if test_cases else None
+            if parsed_cases:
+                if len(parsed_cases) > 20:
+                    raise ValueError("Maximum 20 test cases allowed per compare_prompts call.")
+                if len(parsed_candidates) * len(parsed_cases) > 30:
+                    raise ValueError(
+                        "Maximum 30 candidate x test_case executions allowed per compare_prompts call."
+                    )
+                for tc in parsed_cases:
+                    if tc.user_input:
+                        _check_input_length(tc.user_input, f"test_case[{tc.id}].user_input")
             report = await core_compare_prompts(
                 candidates=parsed_candidates,
                 objective=objective,
@@ -306,9 +368,14 @@ def create_mcp_server() -> MCPServer:
     ) -> dict[str, Any]:
         try:
             _check_input_length(prompt, "prompt")
+            if system_prompt:
+                _check_input_length(system_prompt, "system_prompt")
             parsed_cases = [TestCase(**tc) for tc in test_cases]
             if len(parsed_cases) > 20:
                 raise ValueError("Maximum 20 test cases allowed per run_prompt_tests call.")
+            for tc in parsed_cases:
+                if tc.user_input:
+                    _check_input_length(tc.user_input, f"test_case[{tc.id}].user_input")
             report = await core_run_prompt_tests(
                 prompt=prompt,
                 test_cases=parsed_cases,
@@ -369,6 +436,7 @@ def create_mcp_server() -> MCPServer:
     ) -> dict[str, Any]:
         try:
             result = core_render_template(template_id=template_id, variables=variables or {})
+            _check_input_length(result.rendered_prompt, "rendered_prompt")
             return result.model_dump()
         except (ValueError, KeyError) as exc:
             raise ToolError(str(exc)) from exc
@@ -612,7 +680,8 @@ class BearerAuthASGIMiddleware:
 
         headers = {k.lower(): v for k, v in scope.get("headers", [])}
         auth_value = headers.get(b"authorization", b"").decode("latin-1")
-        if not auth_value.startswith("Bearer "):
+        scheme, sep, provided = auth_value.partition(" ")
+        if not sep or scheme.lower() != "bearer" or not provided.strip():
             resp = JSONResponse(
                 {"error": "Unauthorized", "detail": "Missing Bearer token"},
                 status_code=401,
@@ -621,7 +690,7 @@ class BearerAuthASGIMiddleware:
             await resp(scope, receive, send)
             return
 
-        provided = auth_value[7:].strip()
+        provided = provided.strip()
         if not hmac.compare_digest(provided, self.expected_token):
             resp = JSONResponse(
                 {"error": "Forbidden", "detail": "Invalid Bearer token"},
@@ -664,4 +733,10 @@ def build_http_app(host: str = "0.0.0.0", streamable_http_path: str = "/mcp") ->
     auth_token = load_toolkit_settings().mcp_auth_token
     if auth_token:
         app = BearerAuthASGIMiddleware(app, auth_token)
+    elif host in ("0.0.0.0", "::"):
+        logger.warning(
+            "SECURITY WARNING: Binding MCP Streamable HTTP server on %s without MCP_AUTH_TOKEN. "
+            "Set MCP_AUTH_TOKEN for remote/public deployments or bind to 127.0.0.1.",
+            host,
+        )
     return HealthCheckASGIMiddleware(app)

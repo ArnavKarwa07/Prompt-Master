@@ -56,7 +56,7 @@ CREATE INDEX IF NOT EXISTS idx_prompt_history_created_at ON prompt_history(creat
 -- =====================================================
 -- KNOWLEDGE_VECTORS TABLE
 -- Shared RAG knowledge base with optimized storage
--- Uses halfvec for 50% storage reduction where supported
+-- Uses vector(1536); halfvec(1536) can optionally be used on pgvector >= 0.7 for ~50% storage reduction
 -- =====================================================
 CREATE TABLE IF NOT EXISTS knowledge_vectors (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -66,7 +66,9 @@ CREATE TABLE IF NOT EXISTS knowledge_vectors (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- Vector similarity search index (IVFFlat for memory efficiency)
+-- Vector similarity search index (IVFFlat for memory efficiency).
+-- Note: For small/Nano-tier tables (<10k rows), HNSW generally provides better recall
+-- without list training requirements (see migration-v3.sql for upgrade SQL).
 CREATE INDEX IF NOT EXISTS idx_knowledge_vectors_embedding 
 ON knowledge_vectors 
 USING ivfflat (embedding vector_cosine_ops)
@@ -97,7 +99,7 @@ CREATE INDEX IF NOT EXISTS idx_project_context_project_id ON project_context(pro
 -- =====================================================
 CREATE OR REPLACE FUNCTION match_knowledge_vectors(
     query_embedding vector(1536),
-    match_threshold FLOAT DEFAULT 0.7,
+    match_threshold FLOAT DEFAULT 0.3,
     match_count INT DEFAULT 5
 )
 RETURNS TABLE (
@@ -107,6 +109,7 @@ RETURNS TABLE (
     similarity FLOAT
 )
 LANGUAGE plpgsql
+SET search_path = public, pg_temp
 AS $$
 BEGIN
     RETURN QUERY
@@ -162,7 +165,7 @@ CREATE POLICY "Users can view own profile" ON users
     FOR SELECT USING (auth.uid() = id);
 
 CREATE POLICY "Users can update own profile" ON users
-    FOR UPDATE USING (auth.uid() = id);
+    FOR UPDATE USING (auth.uid() = id) WITH CHECK (auth.uid() = id);
 
 -- Projects: users can only access their own
 CREATE POLICY "Users can view own projects" ON projects
@@ -223,6 +226,7 @@ CREATE POLICY "Authenticated users can read knowledge" ON knowledge_vectors
 CREATE OR REPLACE FUNCTION get_db_size_mb()
 RETURNS NUMERIC
 LANGUAGE sql
+SET search_path = public, pg_temp
 AS $$
     SELECT pg_database_size(current_database()) / (1024 * 1024)::NUMERIC;
 $$;
@@ -231,6 +235,7 @@ $$;
 CREATE OR REPLACE FUNCTION cleanup_old_prompt_history()
 RETURNS INTEGER
 LANGUAGE plpgsql
+SET search_path = public, pg_temp
 AS $$
 DECLARE
     deleted_count INTEGER;
@@ -256,7 +261,10 @@ $$;
 -- UPDATED_AT TRIGGER
 -- =====================================================
 CREATE OR REPLACE FUNCTION update_updated_at()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
 BEGIN
     NEW.updated_at = NOW();
     RETURN NEW;

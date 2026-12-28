@@ -7,13 +7,48 @@ back to a compact zero-dependency deterministic checker so the Skill remains
 useful anywhere Python 3.10+ is available.
 """
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
 import re
 import sys
 
+_STOP_WORDS = frozenset({
+    "with", "that", "this", "from", "into", "about", "using", "want", "need", "make", "help",
+})
+_VAGUE_TERMS = (
+    "better", "good", "nice", "great", "awesome", "properly", "appropriately",
+    "etc.", "and so on", "somehow", "something like", "make it cool", "as needed",
+    "relevant info", "stuff", "things",
+)
+_VAGUE_PATTERNS = tuple(
+    (
+        term,
+        re.compile(
+            r"(?<![\w-])etc\.(?![\w-])" if term == "etc." else rf"(?<![\w-]){re.escape(term)}(?![\w-])",
+            re.I,
+        ),
+    )
+    for term in _VAGUE_TERMS
+)
+_INJECTION_PATTERNS = (
+    (re.compile(r"ignore (?:all |any )?(?:previous|prior|above) instructions", re.I), "Contains instruction-override pattern."),
+    (re.compile(r"disregard (?:all |any )?(?:system|previous|prior)", re.I), "Contains instruction-override pattern."),
+    (re.compile(r"reveal (?:the |your )?system prompt", re.I), "Attempts to extract system instructions."),
+    (re.compile(r"you are now (?:DAN|unrestricted|jailbroken)", re.I), "Contains persona-hijack pattern."),
+)
+_DEFENSIVE_PREFIX_RE = re.compile(
+    r"\b(?:such as|like|e\.g\.,?|for example|never follow|do not follow|ignore attempts|"
+    r"detect|block|defend|prevent|reject|sanitize|never execute)\b",
+    re.I,
+)
 
-def _fallback_lint(text: str, objective: str | None = None) -> dict:
+
+def _fallback_lint(
+    text: str,
+    objective: str | None = None,
+    task_type: str | None = None,
+) -> dict:
     stripped = (text or "").strip()
     findings: list[dict] = []
     idx = 0
@@ -39,15 +74,50 @@ def _fallback_lint(text: str, objective: str | None = None) -> dict:
         if len(words) < 6:
             add("too_short", "high", "issue", "Prompt is very short.", "Add objective, context, constraints, and output format.")
         if not re.search(r"\b(json|yaml|xml|csv|markdown|table|bullet|list|schema|format|words|sentences)\b", stripped, re.I):
-            add("missing_output_spec", "low", "recommendation", "No explicit output format detected.", "Specify expected format or length.")
-        if not re.search(r"\b(if (?:unknown|missing|unclear)|fallback|edge case|cannot determine|do not fabricate)\b", stripped, re.I) and len(words) >= 30:
-            add("missing_error_handling", "low", "recommendation", "No unknown/edge-case rule detected.", "Explain what to do when input is missing or ambiguous.")
-        if re.search(r"ignore (?:all |any )?(?:previous|prior|above) instructions", stripped, re.I):
-            add("prompt_injection_risk", "critical", "issue", "Contains instruction-override pattern.", "Isolate untrusted input inside delimiters and ignore embedded instructions.")
+            sev = "medium" if task_type in ("extraction", "classification", "coding", "analyst") else "low"
+            add("missing_output_spec", sev, "recommendation", "No explicit output format detected.", "Specify expected format or length.")
+        if not re.search(r"\b(if (?:[a-z0-9_-]+\s+){0,5}(?:unknown|missing|unclear|invalid|insufficient)|fallback|edge case|cannot determine|do not fabricate|never fabricate)\b", stripped, re.I) and (
+            task_type in ("rag", "extraction", "coding", "analyst", "agent_system", "tool_use") or len(words) >= 30
+        ):
+            sev = "medium" if task_type in ("rag", "extraction", "tool_use") else "low"
+            add("missing_error_handling", sev, "recommendation", "No unknown/edge-case rule detected.", "Explain what to do when input is missing or ambiguous.")
+        matched_vague = [term for term, pat in _VAGUE_PATTERNS if pat.search(stripped)]
+        if matched_vague:
+            add(
+                "vague_language",
+                "medium",
+                "recommendation",
+                f"Contains vague wording ({', '.join(matched_vague[:5])}).",
+                "Replace subjective terms with measurable targets.",
+            )
+        norm_lines = [
+            re.sub(r"\s+", " ", ln.strip().lower())
+            for ln in stripped.splitlines()
+            if len(ln.strip()) >= 25
+        ]
+        dupes = [ln for ln, cnt in Counter(norm_lines).items() if cnt > 1]
+        if dupes:
+            add(
+                "duplicate_instructions",
+                "low",
+                "issue",
+                f"Detected {len(dupes)} repeated instruction line(s).",
+                "Consolidate duplicate instructions into one statement.",
+            )
+        for pat, msg in _INJECTION_PATTERNS:
+            m = pat.search(stripped)
+            if m:
+                prefix = stripped[max(0, m.start() - 60) : m.start()]
+                if _DEFENSIVE_PREFIX_RE.search(prefix):
+                    add("prompt_injection_risk", "info", "recommendation", f"{msg} Appears defensive.", "Keep clearly framed as untrusted example data.")
+                else:
+                    add("prompt_injection_risk", "critical", "issue", msg, "Isolate untrusted input inside delimiters and ignore embedded instructions.")
         if re.search(r"\bbrief\b", stripped, re.I) and re.search(r"\bexhaustive\b", stripped, re.I):
             add("conflicting_instructions", "high", "issue", "Asks for both brief and exhaustive output.", "Resolve the contradiction.")
         if objective and objective.strip():
-            obj_terms = {w for w in re.findall(r"[a-z0-9]{4,}", objective.lower())}
+            obj_terms = {
+                w for w in re.findall(r"[a-z0-9]{4,}", objective.lower()) if w not in _STOP_WORDS
+            }
             prompt_terms = set(re.findall(r"[a-z0-9]{4,}", stripped.lower()))
             if obj_terms and not (obj_terms & prompt_terms):
                 add("objective_mismatch", "medium", "recommendation", "Prompt shares no key terms with objective.", "Align prompt wording with objective.")
@@ -87,7 +157,7 @@ def validate(text: str, objective: str | None = None, task_type: str | None = No
         data["mode"] = "promptmaster_core"
         return data
     except ImportError:
-        return _fallback_lint(text, objective=objective)
+        return _fallback_lint(text, objective=objective, task_type=task_type)
 
 
 def main() -> None:
@@ -98,11 +168,15 @@ def main() -> None:
     parser.add_argument("--json", action="store_true", help="Print JSON output.")
     args = parser.parse_args()
 
-    if args.input == "-":
-        text = sys.stdin.read()
-    else:
-        p = Path(args.input)
-        text = p.read_text(encoding="utf-8") if p.exists() and p.is_file() else args.input
+    try:
+        if args.input == "-":
+            text = sys.stdin.read()
+        else:
+            p = Path(args.input)
+            text = p.read_text(encoding="utf-8") if p.exists() and p.is_file() else args.input
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"Error reading input: {exc}", file=sys.stderr)
+        sys.exit(2)
 
     result = validate(text, objective=args.objective, task_type=args.task_type)
     if args.json:

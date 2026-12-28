@@ -1,11 +1,14 @@
 """Entry point for running the Prompt Master MCP server via stdio or Streamable HTTP."""
 import argparse
+import logging
 import os
 
 import uvicorn
 
 from promptmaster.core.config import load_env_file
 from promptmaster.mcp_server.server import build_http_app, create_mcp_server
+
+logger = logging.getLogger(__name__)
 
 
 def main() -> None:
@@ -19,8 +22,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--host",
-        default=os.getenv("MCP_HOST", "0.0.0.0"),
-        help="Bind host for streamable-http transport (default: 0.0.0.0).",
+        default=os.getenv("MCP_HOST", "127.0.0.1"),
+        help="Bind host for streamable-http transport (default: 127.0.0.1; set 0.0.0.0 with MCP_AUTH_TOKEN for containers).",
     )
     parser.add_argument(
         "--port",
@@ -39,6 +42,12 @@ def main() -> None:
         server = create_mcp_server()
         server.run(transport="stdio")
     else:
+        if args.host in ("0.0.0.0", "::") and not os.getenv("MCP_AUTH_TOKEN"):
+            logger.warning(
+                "Starting MCP server on %s:%s WITHOUT MCP_AUTH_TOKEN.",
+                args.host,
+                args.port,
+            )
         app = build_http_app(host=args.host, streamable_http_path=args.path)
         uvicorn.run(app, host=args.host, port=args.port)
 

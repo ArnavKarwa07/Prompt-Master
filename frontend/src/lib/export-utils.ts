@@ -47,6 +47,17 @@ function yamlQuote(value: string): string {
   return JSON.stringify(value.replace(/\s+/g, " ").trim());
 }
 
+function getBacktickFence(content: string): string {
+  const matches = content.match(/`+/g);
+  let longest = 0;
+  if (matches) {
+    for (const run of matches) {
+      if (run.length > longest) longest = run.length;
+    }
+  }
+  return "`".repeat(Math.max(3, longest + 1));
+}
+
 /**
  * Trigger a safe browser file download via Blob + object URL cleanup.
  * Returns `false` when called outside a browser DOM environment.
@@ -104,19 +115,21 @@ export function formatPromptAsMarkdown(opts: PromptExportOptions): string {
     lines.push("");
   }
 
+  const promptFence = getBacktickFence(opts.prompt);
   lines.push("## Prompt");
   lines.push("");
-  lines.push("```text");
+  lines.push(`${promptFence}text`);
   lines.push(opts.prompt);
-  lines.push("```");
+  lines.push(promptFence);
 
   if (opts.optimizedPrompt && opts.optimizedPrompt.trim()) {
+    const optFence = getBacktickFence(opts.optimizedPrompt);
     lines.push("");
     lines.push("## Optimized Prompt");
     lines.push("");
-    lines.push("```text");
+    lines.push(`${optFence}text`);
     lines.push(opts.optimizedPrompt);
-    lines.push("```");
+    lines.push(optFence);
   }
 
   if (opts.notes && opts.notes.length > 0) {

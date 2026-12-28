@@ -1,7 +1,8 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef } from "react";
+import { Suspense, useState, useEffect, useCallback, useRef } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { useUser, useAuth } from "@clerk/nextjs";
 import {
   Plus,
@@ -143,10 +144,29 @@ export default function DashboardPage() {
   return <AuthenticatedDashboard />;
 }
 
+function DashboardTabParamSync({
+  onTabParam,
+}: {
+  onTabParam: (tab: string) => void;
+}) {
+  const searchParams = useSearchParams();
+  const tabParam = searchParams.get("tab");
+  const lastHandledRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!tabParam || lastHandledRef.current === tabParam) return;
+    lastHandledRef.current = tabParam;
+    queueMicrotask(() => onTabParam(tabParam));
+  }, [tabParam, onTabParam]);
+
+  return null;
+}
+
 function AuthenticatedDashboard() {
   const { user, isLoaded } = useUser();
   const { getToken } = useAuth();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const uploadCardRef = useRef<HTMLButtonElement>(null);
 
   const [activeTab, setActiveTab] = useState<DashboardTab>("optimize");
   const [projects, setProjects] = useState<Project[]>([]);
@@ -155,7 +175,7 @@ function AuthenticatedDashboard() {
     string | null
   >(null);
   const [history, setHistory] = useState<PromptHistoryItem[]>([]);
-  const [historyLimit, setHistoryLimit] = useState<number>(5);
+  const [historyLimit, setHistoryLimit] = useState<number>(10);
   const [newProjectName, setNewProjectName] = useState("");
   const [projectNameError, setProjectNameError] = useState<string | null>(null);
   const [isCreating, setIsCreating] = useState(false);
@@ -191,14 +211,33 @@ function AuthenticatedDashboard() {
           api.setToken(token);
         }
       } else {
+        api.setTokenRefreshCallback(null);
         api.setToken(null);
       }
     }
     syncToken();
     return () => {
       active = false;
+      api.setTokenRefreshCallback(null);
     };
   }, [user, getToken]);
+
+  const handleTabParam = useCallback(
+    (tab: string) => {
+      if (tab === "projects") {
+        setActiveTab("projects");
+      } else if (tab === "history") {
+        setActiveTab("history");
+      } else if (tab === "upload") {
+        uploadCardRef.current?.scrollIntoView({
+          behavior: "smooth",
+          block: "center",
+        });
+        uploadCardRef.current?.focus();
+      }
+    },
+    []
+  );
 
   const fetchProjectFiles = useCallback(
     async (projectId: string) => {
@@ -362,19 +401,12 @@ function AuthenticatedDashboard() {
     }
   };
 
-  const handleFileUpload = async (file: File) => {
-    if (!selectedProject) {
-      toast.error("Select a project first to attach context files.");
-      setActiveTab("projects");
-      return;
-    }
-
-    setIsUploading(true);
+  const handleFileUpload = async (file: File, targetProjectId: string) => {
     try {
       const token = await getToken();
       api.setToken(token);
 
-      const result = await api.uploadContextFile(selectedProject.id, file);
+      const result = await api.uploadContextFile(targetProjectId, file);
       if (result.status === "indexed") {
         toast.success(
           `${middleTruncateFilename(result.filename, 28)} indexed (${result.vectors_stored} vector chunks)`
@@ -388,14 +420,11 @@ function AuthenticatedDashboard() {
           `${middleTruncateFilename(result.filename, 28)} uploaded (${result.chunks_created} chunks; TF-IDF fallback active)`
         );
       }
-      await fetchProjectFiles(selectedProject.id);
     } catch (error) {
       console.error("Failed to upload file:", error);
       toast.error(
         error instanceof Error ? error.message : "Failed to upload file"
       );
-    } finally {
-      setIsUploading(false);
     }
   };
 
@@ -515,6 +544,9 @@ function AuthenticatedDashboard() {
 
   return (
     <div className="flex min-h-svh flex-col bg-white text-black">
+      <Suspense fallback={null}>
+        <DashboardTabParamSync onTabParam={handleTabParam} />
+      </Suspense>
       <Header />
 
       {/* Hidden shared file input triggered by Violet Upload Card & Optimize Bar */}
@@ -528,18 +560,27 @@ function AuthenticatedDashboard() {
         multiple
         onChange={async (e) => {
           const files = Array.from(e.target.files || []);
-          if (files.length) {
-            const maxFiles = 2;
-            const selected = files.slice(0, maxFiles);
-            if (files.length > maxFiles) {
-              toast.error(
-                `You can upload up to ${maxFiles} files at a time.`
-              );
+          e.target.value = "";
+          if (!files.length) return;
+          if (!selectedProject) {
+            toast.error("Select a project first to attach context files.");
+            setActiveTab("projects");
+            return;
+          }
+          const targetProjectId = selectedProject.id;
+          const maxFiles = 2;
+          const batch = files.slice(0, maxFiles);
+          if (files.length > maxFiles) {
+            toast.error(`You can upload up to ${maxFiles} files at a time.`);
+          }
+          setIsUploading(true);
+          try {
+            for (const file of batch) {
+              await handleFileUpload(file, targetProjectId);
             }
-            for (const file of selected) {
-              await handleFileUpload(file);
-            }
-            e.target.value = "";
+          } finally {
+            await fetchProjectFiles(targetProjectId);
+            setIsUploading(false);
           }
         }}
       />
@@ -567,6 +608,7 @@ function AuthenticatedDashboard() {
               {/* Signature Split #5c4ade Voltage Violet Upload Card */}
               <div className="lg:col-span-5">
                 <button
+                  ref={uploadCardRef}
                   type="button"
                   onClick={triggerProjectUpload}
                   disabled={isUploading}
@@ -627,7 +669,7 @@ function AuthenticatedDashboard() {
               <div className="slush-card bg-[#ffd731] border border-black rounded-[24px] p-5 flex items-center justify-between gap-4">
                 <div>
                   <p className="text-xs font-bold uppercase tracking-wider text-black/80">
-                    Avg Score
+                    Avg Score{history.length > 0 ? ` (last ${history.length})` : ""}
                   </p>
                   <p className="text-3xl font-extrabold text-black tabular-nums mt-1">
                     {avgScore}/100
@@ -644,7 +686,7 @@ function AuthenticatedDashboard() {
               <div className="slush-card bg-[#e9ccff] border border-black rounded-[24px] p-5 flex items-center justify-between gap-4">
                 <div className="min-w-0">
                   <p className="text-xs font-bold uppercase tracking-wider text-black/80">
-                    Favorite Agent
+                    Favorite Agent{history.length > 0 ? ` (last ${history.length})` : ""}
                   </p>
                   <p className="text-2xl sm:text-3xl font-extrabold text-black capitalize truncate mt-1">
                     {favoriteAgent}
@@ -920,7 +962,7 @@ function AuthenticatedDashboard() {
                               ? "new-project-name-error"
                               : undefined
                           }
-                          className="slush-field w-full min-h-[44px] rounded-full border border-black bg-white px-4 text-base text-black placeholder:text-black/45 focus-visible:outline-2 focus-visible:outline-black focus-visible:outline-offset-2 disabled:opacity-60"
+                          className="slush-field w-full min-h-[44px] rounded-full border border-black bg-white px-4 text-base text-black focus-visible:outline-2 focus-visible:outline-black focus-visible:outline-offset-2 disabled:opacity-60"
                         />
                         {projectNameError && (
                           <p
@@ -1220,25 +1262,33 @@ function AuthenticatedDashboard() {
                       </article>
                     ))}
 
-                    <div className="flex justify-center pt-2">
-                      {historyLimit < 10 ? (
-                        <button
-                          type="button"
-                          onClick={() => setHistoryLimit(10)}
-                          className="slush-ghost min-h-[44px] inline-flex items-center justify-center rounded-full border border-black bg-white px-6 text-sm font-semibold text-black hover:bg-[#e9e9e9] transition-colors cursor-pointer"
-                        >
-                          See more
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setHistoryLimit(5)}
-                          className="slush-ghost min-h-[44px] inline-flex items-center justify-center rounded-full border border-black bg-white px-6 text-sm font-semibold text-black hover:bg-[#e9e9e9] transition-colors cursor-pointer"
-                        >
-                          Show less
-                        </button>
-                      )}
-                    </div>
+                    {(history.length >= historyLimit && historyLimit < 50) ||
+                    historyLimit > 10 ? (
+                      <div className="flex justify-center gap-3 pt-2">
+                        {history.length >= historyLimit && historyLimit < 50 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setHistoryLimit((prev) =>
+                                prev < 25 ? 25 : 50
+                              )
+                            }
+                            className="slush-ghost min-h-[44px] inline-flex items-center justify-center rounded-full border border-black bg-white px-6 text-sm font-semibold text-black hover:bg-[#e9e9e9] transition-colors cursor-pointer"
+                          >
+                            See more
+                          </button>
+                        )}
+                        {historyLimit > 10 && (
+                          <button
+                            type="button"
+                            onClick={() => setHistoryLimit(10)}
+                            className="slush-ghost min-h-[44px] inline-flex items-center justify-center rounded-full border border-black bg-white px-6 text-sm font-semibold text-black hover:bg-[#e9e9e9] transition-colors cursor-pointer"
+                          >
+                            Show less
+                          </button>
+                        )}
+                      </div>
+                    ) : null}
                   </div>
                 )}
               </TabsContent>

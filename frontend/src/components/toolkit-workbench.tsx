@@ -31,7 +31,7 @@ import {
   type LintReport,
   type ToolkitStatus,
 } from "@/lib/api";
-import { lintPromptLocal } from "@/lib/local-linter";
+import { estimateTokens, lintPromptLocal } from "@/lib/local-linter";
 import {
   clearGuestHistory,
   consumeHandoff,
@@ -148,10 +148,17 @@ export function ToolkitWorkbench() {
   const [guestHistory, setGuestHistory] = useState<GuestHistoryItem[]>([]);
   const [showHistory, setShowHistory] = useState(false);
   const [showExports, setShowExports] = useState(false);
+  const [liveScore, setLiveScore] = useState<{
+    score: number;
+    issues: number;
+  } | null>(null);
   const reqIdRef = useRef(0);
+  const serverSnapshotRef = useRef<{ eval?: string; improve?: string }>({});
   const tabRefs = useRef<Partial<Record<InspectorTab, HTMLButtonElement | null>>>(
     {}
   );
+
+  const currentSnapshot = `${rubricId}\0${objective.trim()}\0${prompt}`;
 
   const handleTabKeyDown = (
     e: React.KeyboardEvent<HTMLButtonElement>,
@@ -179,13 +186,16 @@ export function ToolkitWorkbench() {
   useEffect(() => {
     let active = true;
 
-    queueMicrotask(() => {
-      if (!active) return;
-      setGuestHistory(loadGuestHistory());
-
-      const fromHash = decodeShareState(window.location.hash);
-      const incoming = fromHash ?? consumeHandoff("workbench");
-      if (!incoming) return;
+    const applyIncoming = (
+      incoming: NonNullable<ReturnType<typeof decodeShareState>>,
+      fromShareHash: boolean
+    ) => {
+      reqIdRef.current += 1;
+      setActiveAction(null);
+      setEvalResult(null);
+      setImproveResult(null);
+      setShowDiff(false);
+      serverSnapshotRef.current = {};
 
       const nextPrompt = incoming.prompt ?? "";
       const nextObjective = incoming.objective ?? "";
@@ -194,11 +204,12 @@ export function ToolkitWorkbench() {
           ? incoming.rubricId
           : "general";
 
-      if (nextPrompt) setPrompt(nextPrompt);
-      if (nextObjective) setObjective(nextObjective);
+      setPrompt(nextPrompt);
+      setObjective(nextObjective);
       if (incoming.rubricId && RUBRIC_IDS.has(incoming.rubricId)) {
         setRubricId(nextRubric);
       }
+      setPromptError(null);
       if (nextPrompt.trim()) {
         const localReport = lintPromptLocal({
           prompt: nextPrompt,
@@ -208,11 +219,34 @@ export function ToolkitWorkbench() {
         setLintReport(localReport);
         setLintSource("local");
         setActiveTab("findings");
+      } else {
+        setLintReport(null);
+        setLintSource(null);
       }
-      if (fromHash) {
+      if (fromShareHash) {
         toast.info("Loaded shared prompt from link.");
       }
+    };
+
+    const handleHashChange = () => {
+      if (!active) return;
+      const fromHash = decodeShareState(window.location.hash);
+      if (fromHash) {
+        applyIncoming(fromHash, true);
+      }
+    };
+
+    queueMicrotask(() => {
+      if (!active) return;
+      setGuestHistory(loadGuestHistory());
+
+      const fromHash = decodeShareState(window.location.hash);
+      const incoming = fromHash ?? consumeHandoff("workbench");
+      if (!incoming) return;
+      applyIncoming(incoming, Boolean(fromHash));
     });
+
+    window.addEventListener("hashchange", handleHashChange);
 
     api
       .getToolkitStatus()
@@ -225,8 +259,30 @@ export function ToolkitWorkbench() {
     return () => {
       active = false;
       reqIdRef.current += 1;
+      window.removeEventListener("hashchange", handleHashChange);
     };
   }, []);
+
+  // Debounced 0ms offline live local lint score pill as the user types
+  useEffect(() => {
+    const trimmed = prompt.trim();
+    if (!trimmed) {
+      const clearTimer = setTimeout(() => setLiveScore(null), 0);
+      return () => clearTimeout(clearTimer);
+    }
+    const timer = setTimeout(() => {
+      const report = lintPromptLocal({
+        prompt,
+        objective: objective.trim() || undefined,
+        task_type: rubricId,
+      });
+      setLiveScore({
+        score: report.structural_score,
+        issues: report.issue_count,
+      });
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [prompt, objective, rubricId]);
 
   const ensurePrompt = (): boolean => {
     if (!prompt.trim()) {
@@ -240,6 +296,17 @@ export function ToolkitWorkbench() {
 
   const runLint = () => {
     if (!ensurePrompt()) return;
+    reqIdRef.current += 1;
+    setActiveAction(null);
+    if (serverSnapshotRef.current.eval !== currentSnapshot) {
+      setEvalResult(null);
+      serverSnapshotRef.current.eval = undefined;
+    }
+    if (serverSnapshotRef.current.improve !== currentSnapshot) {
+      setImproveResult(null);
+      setShowDiff(false);
+      serverSnapshotRef.current.improve = undefined;
+    }
     const report = lintPromptLocal({
       prompt,
       objective: objective.trim() || undefined,
@@ -279,6 +346,7 @@ export function ToolkitWorkbench() {
         use_model: true,
       });
       if (reqId !== reqIdRef.current) return;
+      serverSnapshotRef.current.eval = currentSnapshot;
       setEvalResult(res);
       setLintReport(res.lint_report);
       setLintSource("server");
@@ -317,6 +385,7 @@ export function ToolkitWorkbench() {
         task_type: rubricId,
       });
       if (reqId !== reqIdRef.current) return;
+      serverSnapshotRef.current.improve = currentSnapshot;
       setImproveResult(res);
       setLintReport(res.optimized_lint);
       setLintSource("server");
@@ -412,6 +481,12 @@ export function ToolkitWorkbench() {
   };
 
   const handleRestoreHistory = (item: GuestHistoryItem) => {
+    reqIdRef.current += 1;
+    setActiveAction(null);
+    setEvalResult(null);
+    setImproveResult(null);
+    setShowDiff(false);
+    serverSnapshotRef.current = {};
     setPrompt(item.prompt);
     setObjective(item.objective || "");
     setPromptError(null);
@@ -446,7 +521,20 @@ export function ToolkitWorkbench() {
     setImproveResult(null);
     setShowDiff(false);
     setShowExports(false);
+    setLiveScore(null);
+    serverSnapshotRef.current = {};
     setActiveTab("findings");
+    if (typeof window !== "undefined" && window.location.hash) {
+      try {
+        window.history.replaceState(
+          null,
+          "",
+          window.location.pathname + window.location.search
+        );
+      } catch {
+        // ignore history update failure
+      }
+    }
   };
 
   const exportPromptText = improveResult?.optimized_prompt || prompt;
@@ -509,7 +597,7 @@ export function ToolkitWorkbench() {
 
   const isBusy = activeAction !== null;
   const wordCount = prompt.trim() ? prompt.trim().split(/\s+/).length : 0;
-  const estTokens = prompt.trim() ? Math.max(1, Math.ceil(prompt.length / 4)) : 0;
+  const estTokens = estimateTokens(prompt.trim());
 
   return (
     <div className="slush-card-lg overflow-hidden bg-[#ffffff]">
@@ -641,6 +729,7 @@ export function ToolkitWorkbench() {
               <input
                 id="wb-objective"
                 type="text"
+                maxLength={2000}
                 value={objective}
                 onChange={(e) => setObjective(e.target.value)}
                 onKeyDown={handleEditorKeyDown}
@@ -697,6 +786,7 @@ export function ToolkitWorkbench() {
 
             <textarea
               id="wb-prompt"
+              maxLength={50000}
               value={prompt}
               onChange={(e) => {
                 setPrompt(e.target.value);
@@ -724,9 +814,27 @@ export function ToolkitWorkbench() {
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-tier-caption font-mono text-[#000000]/80">
-              <span>
-                {wordCount} words · ~{estTokens} est. tokens
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span>
+                  {wordCount} words · ~{estTokens} est. tokens
+                </span>
+                {liveScore !== null && (
+                  <span
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-full border border-black px-2.5 py-0.5 text-[0.7rem] font-bold text-[#000000] tabular-nums",
+                      liveScore.score >= 80
+                        ? "bg-[#ffd731]"
+                        : liveScore.score >= 60
+                        ? "bg-[#e9ccff]"
+                        : "bg-[#fb4903]"
+                    )}
+                    title="Instant offline structural lint score"
+                  >
+                    Live lint: {liveScore.score}/100
+                    {liveScore.issues > 0 && ` · ${liveScore.issues} issue${liveScore.issues === 1 ? "" : "s"}`}
+                  </span>
+                )}
+              </div>
               {(prompt || objective || lintReport || evalResult || improveResult) && (
                 <button
                   type="button"
@@ -939,6 +1047,25 @@ export function ToolkitWorkbench() {
           </div>
 
           <div className="p-5 sm:p-8 flex-1 space-y-5">
+            {activeAction !== null && (
+              <div
+                role="status"
+                aria-live="polite"
+                aria-busy="true"
+                className="slush-card bg-[#ffffff] p-4 space-y-3"
+              >
+                <div className="flex items-center gap-2.5 text-tier-small font-bold text-[#000000]">
+                  <Loader2 className="h-4 w-4 animate-spin shrink-0" aria-hidden="true" />
+                  <span>
+                    {activeAction === "evaluate"
+                      ? "Evaluating prompt against rubric…"
+                      : "Generating revised prompt…"}
+                  </span>
+                </div>
+                <div className="slush-skeleton h-3 w-3/4 rounded-full bg-[#e9e9e9]" />
+                <div className="slush-skeleton h-3 w-1/2 rounded-full bg-[#e9e9e9]" />
+              </div>
+            )}
             {/* FINDINGS TAB */}
             {activeTab === "findings" && (
               <div

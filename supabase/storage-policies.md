@@ -40,7 +40,7 @@ USING (
 3. Keep it as a **private** bucket (not public)
 4. Go to Policies tab and add the above policies
 
-## Important Note on Clerk Auth Mapping
+## Important Note on Clerk Auth Mapping & RLS Caveat
 
 The FastAPI backend accesses Supabase Storage with the `service_role` key and verifies
 every request's Clerk JWT and project ownership before reading, writing, or deleting
@@ -48,5 +48,13 @@ files. Storage paths are scoped by the deterministic UUIDv5 derived from the Cle
 
 `{uuid5(NAMESPACE_URL, "clerk:<clerk_user_id>")}/{project_id}/{sanitized_filename}`
 
-The RLS policies above are defense-in-depth for direct client access (which requires
-configuring Supabase to accept Clerk JWTs with matching `sub` claims).
+> **Caveat on Clerk `sub` vs UUIDv5:** Clerk JWT `sub` claims are strings like
+> `user_2abc...` rather than UUIDs. Because the policies above compare `auth.uid()::text`
+> against the first folder segment (which the backend writes as a deterministic UUIDv5),
+> direct client-side Supabase Storage access using a raw Clerk JWT will **not** match
+> `auth.uid()` unless you either:
+> 1. Route all storage access through the FastAPI backend (the current architecture), or
+> 2. Issue a custom JWT/claim containing the exact UUIDv5 matching the folder prefix.
+
+In production, keep the `user-files` bucket private and never expose the `service_role` key
+to clients.

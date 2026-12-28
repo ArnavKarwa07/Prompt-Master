@@ -6,6 +6,7 @@ authoritative source index from promptmaster/knowledge/sources.json. Supports
 plain lexical full-text search with stop-word removal.
 """
 from collections import Counter
+from functools import lru_cache
 import json
 import math
 from pathlib import Path
@@ -103,22 +104,41 @@ def _tokenize(text: str) -> list[str]:
     return [t for t in re.findall(r"[a-z0-9][a-z0-9_-]*", text.lower()) if len(t) > 1 and t not in _STOP_WORDS]
 
 
+@lru_cache(maxsize=4)
+def _load_sources_cached(sources_path_str: str) -> tuple[KnowledgeSource, ...]:
+    path = Path(sources_path_str)
+    if not path.exists():
+        return ()
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    return tuple(KnowledgeSource(**entry) for entry in raw)
+
+
 def load_sources() -> list[KnowledgeSource]:
     """Load the authoritative source index JSON."""
-    if not _SOURCES_FILE.exists():
-        return []
-    raw = json.loads(_SOURCES_FILE.read_text(encoding="utf-8"))
-    return [KnowledgeSource(**entry) for entry in raw]
+    return list(_load_sources_cached(str(_SOURCES_FILE)))
 
 
-def list_knowledge_docs(category: Optional[str] = None) -> list[KnowledgeDocument]:
-    """Load all structured reference markdown documents."""
+def _derive_last_verified(doc_id: str, sources: tuple[KnowledgeSource, ...], fallback: str) -> str:
+    dates = [
+        s.last_verified
+        for s in sources
+        if doc_id in s.sections and s.last_verified
+    ]
+    return max(dates) if dates else fallback
+
+
+@lru_cache(maxsize=4)
+def _load_docs_and_index_cached(
+    refs_dir_str: str,
+    sources_path_str: str,
+) -> tuple[tuple[KnowledgeDocument, ...], dict[str, float], tuple[Counter[str], ...], tuple[float, ...]]:
+    refs_dir = Path(refs_dir_str)
+    sources = _load_sources_cached(sources_path_str)
     docs: list[KnowledgeDocument] = []
     for meta in _DOC_REGISTRY:
-        if category and meta["category"] != category:
-            continue
-        path = _REFS_DIR / meta["filename"]
+        path = refs_dir / meta["filename"]
         content = path.read_text(encoding="utf-8") if path.exists() else ""
+        last_verified = _derive_last_verified(meta["id"], sources, meta["last_verified"])
         docs.append(
             KnowledgeDocument(
                 id=meta["id"],
@@ -127,10 +147,50 @@ def list_knowledge_docs(category: Optional[str] = None) -> list[KnowledgeDocumen
                 uri=f"promptmaster://knowledge/{meta['id']}",
                 summary=meta["summary"],
                 content=content,
-                last_verified=meta["last_verified"],
+                last_verified=last_verified,
             )
         )
-    return docs
+
+    doc_counts: list[Counter[str]] = []
+    df: Counter[str] = Counter()
+    for d in docs:
+        tokens = _tokenize(f"{d.title} {d.summary} {d.content}")
+        counts = Counter(tokens)
+        doc_counts.append(counts)
+        for term in counts:
+            df[term] += 1
+
+    n = len(docs)
+    idf = {term: math.log((1 + n) / (1 + c)) + 1.0 for term, c in df.items()}
+    doc_norms: list[float] = []
+    for counts in doc_counts:
+        norm = math.sqrt(sum(((1.0 + math.log(f)) * idf[t]) ** 2 for t, f in counts.items()))
+        doc_norms.append(norm)
+
+    return tuple(docs), idf, tuple(doc_counts), tuple(doc_norms)
+
+
+def _extract_snippet(doc: KnowledgeDocument, query_terms: set[str], max_lines: int = 2) -> str:
+    """Return 1-2 matching content lines as a concise search snippet."""
+    matches: list[str] = []
+    for raw_line in doc.content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        line_terms = set(_tokenize(line))
+        if line_terms & query_terms:
+            matches.append(line[:220])
+            if len(matches) >= max_lines:
+                break
+    return " ".join(matches) if matches else doc.summary
+
+
+def list_knowledge_docs(category: Optional[str] = None) -> list[KnowledgeDocument]:
+    """Load all structured reference markdown documents."""
+    docs, _, _, _ = _load_docs_and_index_cached(str(_REFS_DIR), str(_SOURCES_FILE))
+    if not category:
+        return list(docs)
+    return [d for d in docs if d.category == category]
 
 
 def get_knowledge_doc(doc_id: str) -> KnowledgeDocument:
@@ -143,17 +203,12 @@ def get_knowledge_doc(doc_id: str) -> KnowledgeDocument:
 
 def search_knowledge(query: str, top_k: int = 3) -> list[dict]:
     """Simple full-text TF-IDF search across the structured knowledge markdown files."""
-    docs = list_knowledge_docs()
-    if not docs or not query.strip():
+    if top_k <= 0 or not query or not query.strip():
         return []
 
-    doc_tokens = [_tokenize(f"{d.title} {d.summary} {d.content}") for d in docs]
-    df: Counter[str] = Counter()
-    for tokens in doc_tokens:
-        for term in set(tokens):
-            df[term] += 1
-    n = len(docs)
-    idf = {term: math.log((1 + n) / (1 + c)) + 1.0 for term, c in df.items()}
+    docs, idf, doc_counts, doc_norms = _load_docs_and_index_cached(str(_REFS_DIR), str(_SOURCES_FILE))
+    if not docs:
+        return []
 
     q_tokens = _tokenize(query)
     if not q_tokens:
@@ -164,14 +219,12 @@ def search_knowledge(query: str, top_k: int = 3) -> list[dict]:
     if q_norm == 0.0:
         return []
 
+    q_term_set = set(q_vec.keys())
     scored: list[tuple[float, KnowledgeDocument]] = []
-    for doc, tokens in zip(docs, doc_tokens):
-        counts = Counter(tokens)
-        d_vec = {t: (1.0 + math.log(f)) * idf[t] for t, f in counts.items() if t in idf}
-        d_norm = math.sqrt(sum(v * v for v in d_vec.values()))
+    for doc, counts, d_norm in zip(docs, doc_counts, doc_norms):
         if d_norm == 0.0:
             continue
-        dot = sum(v * d_vec.get(t, 0.0) for t, v in q_vec.items())
+        dot = sum(v * ((1.0 + math.log(counts[t])) * idf[t]) for t, v in q_vec.items() if t in counts)
         if dot > 0:
             scored.append((dot / (q_norm * d_norm), doc))
 
@@ -183,6 +236,7 @@ def search_knowledge(query: str, top_k: int = 3) -> list[dict]:
             "category": d.category,
             "uri": d.uri,
             "summary": d.summary,
+            "snippet": _extract_snippet(d, q_term_set),
             "score": round(score, 4),
             "last_verified": d.last_verified,
         }

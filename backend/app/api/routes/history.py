@@ -8,8 +8,8 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.api.models import PromptHistoryItem, PromptHistoryResponse
-from app.core.auth import ClerkUser, clerk_user_id_to_uuid, get_current_user
-from app.core.security import validate_uuid
+from app.api.routes._helpers import is_missing_user_id_column_error, verify_project_owner
+from app.core.auth import ClerkUser, get_current_user
 from app.core.supabase_client import SupabaseService, get_supabase_service
 
 logger = logging.getLogger(__name__)
@@ -28,19 +28,15 @@ async def get_user_history(
     try:
         validated_project_id: Optional[str] = None
         if project_id:
-            validated_project_id = validate_uuid(project_id, field_name="project_id")
-            project = await supabase.get_project(validated_project_id)
-            if not project:
-                raise HTTPException(status_code=404, detail="Project not found")
-            if project.get("user_id") != clerk_user_id_to_uuid(user.id):
-                raise HTTPException(status_code=403, detail="Access denied")
+            project = await verify_project_owner(supabase, project_id, user.id)
+            validated_project_id = project["id"]
 
         try:
             history = await supabase.get_user_prompt_history_v2(
                 user.id, limit, validated_project_id
             )
         except Exception as e:
-            if "user_id does not exist" in str(e):
+            if is_missing_user_id_column_error(e):
                 raw_history = await supabase.get_user_prompt_history(user.id, limit)
                 history = []
                 for h in raw_history:

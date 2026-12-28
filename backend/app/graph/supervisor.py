@@ -2,7 +2,6 @@
 Supervisor Module
 Routes incoming prompts to the appropriate specialized agent using LLM classification.
 """
-import hashlib
 import logging
 from typing import Any, Literal, Optional
 
@@ -10,6 +9,7 @@ from app.agents import AGENT_REGISTRY
 from app.core.config import get_settings
 from app.core.llm import (
     LLMError,
+    build_llm_cache_key,
     classify_llm_error,
     create_chat_llm,
     extract_json_object,
@@ -41,11 +41,7 @@ class Supervisor:
         if self._llm is not None and self._llm_cache_key is None:
             return self._llm
 
-        ts = get_settings().resolve_toolkit_settings()
-        cfg = ts.llm
-        key_fp = hashlib.sha256((cfg.api_key or "").encode("utf-8")).hexdigest()[:12]
-        fb_fp = tuple((fb.provider, fb.model) for fb in ts.fallback_llms)
-        cache_key = (cfg.provider, cfg.base_url, cfg.model, self.model_name, key_fp, fb_fp)
+        cache_key = build_llm_cache_key(self.model_name)
         if self._llm is None or self._llm_cache_key != cache_key:
             self._llm = create_chat_llm(
                 model_name=self.model_name,
@@ -130,14 +126,14 @@ Routing rules:
         except (LLMError, ProviderError) as e:
             classified = classify_llm_error(e)
             logger.warning("Supervisor classification fallback (%s): %s", classified.code, classified.message)
-            result_dict: dict[str, Any] = {
+            return {
                 "agent": "general",
                 "confidence": 0.5,
                 "reasoning": f"Defaulted to general agent ({classified.message})",
+                "error_code": classified.code,
+                "status_code": classified.status_code,
+                "retry_after_seconds": classified.retry_after_seconds,
             }
-            if classified.code == "missing_api_key":
-                result_dict["error_code"] = "missing_api_key"
-            return result_dict
         except Exception as e:
             classified = classify_llm_error(e)
             logger.warning("Supervisor classification fallback (%s)", classified.code)
@@ -145,6 +141,9 @@ Routing rules:
                 "agent": "general",
                 "confidence": 0.5,
                 "reasoning": "Defaulted to general agent due to classification error.",
+                "error_code": classified.code,
+                "status_code": classified.status_code,
+                "retry_after_seconds": classified.retry_after_seconds,
             }
 
 

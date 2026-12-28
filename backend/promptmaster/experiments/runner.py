@@ -16,17 +16,20 @@ from promptmaster.providers.base import ChatMessage, LLMProvider, LLMRequest, Pr
 from promptmaster.providers.registry import get_provider
 
 
+_TEMPLATE_VAR_RE = re.compile(
+    r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}|(?<!\{)\{([a-zA-Z_][a-zA-Z0-9_]*)\}(?!\})"
+)
+
+
 def _render_test_prompt(template: str, variables: dict) -> str:
     def _replace(match: re.Match[str]) -> str:
-        name = match.group(1)
+        name = match.group(1) or match.group(2)
         if name in variables:
             val = variables[name]
             return val if isinstance(val, str) else json.dumps(val)
         return match.group(0)
 
-    rendered = re.sub(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}", _replace, template)
-    rendered = re.sub(r"(?<!\{)\{([a-zA-Z_][a-zA-Z0-9_]*)\}(?!\})", _replace, rendered)
-    return rendered
+    return _TEMPLATE_VAR_RE.sub(_replace, template)
 
 
 def _evaluate_assertions(output: str, case: TestCase) -> tuple[bool, list[str]]:
@@ -64,6 +67,16 @@ async def run_prompt_tests(
     if not test_cases:
         raise ValueError("At least one test case is required")
 
+    # Validate request bounds fast before iterating over cases.
+    try:
+        LLMRequest(
+            messages=[ChatMessage(role="user", content="validate")],
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+    except Exception as exc:
+        raise ValueError(f"Invalid test run parameters: {exc}") from exc
+
     active_provider = provider or get_provider(purpose="test", model_override=model_override)
     if not active_provider.is_configured:
         raise ProviderError(
@@ -81,6 +94,8 @@ async def run_prompt_tests(
     passed = 0
     errors = 0
     observed_model = active_provider.model_name
+    observed_providers_models: set[tuple[str, str]] = set()
+    failover_sources: list[str] = []
 
     for case in test_cases:
         rendered = _render_test_prompt(prompt, case.input_variables)
@@ -102,7 +117,17 @@ async def run_prompt_tests(
                 )
             )
             observed_model = llm_resp.model
+            observed_providers_models.add((llm_resp.provider, llm_resp.model))
             latencies.append(llm_resp.latency_ms)
+
+            meta = getattr(llm_resp, "metadata", None) or {}
+            if isinstance(meta, dict):
+                fb_from = meta.get("fallback_from")
+                if fb_from and fb_from not in failover_sources:
+                    failover_sources.append(str(fb_from))
+                for att in meta.get("failover_attempts") or []:
+                    if att and str(att) not in failover_sources:
+                        failover_sources.append(str(att))
 
             if llm_resp.usage and "total_tokens" in llm_resp.usage:
                 token_totals.append(llm_resp.usage["total_tokens"])
@@ -118,6 +143,8 @@ async def run_prompt_tests(
                     test_case_id=case.id,
                     prompt_label=prompt_label,
                     rendered_prompt=rendered,
+                    provider=llm_resp.provider,
+                    model=llm_resp.model,
                     output=llm_resp.content,
                     latency_ms=llm_resp.latency_ms,
                     usage=llm_resp.usage,
@@ -143,13 +170,19 @@ async def run_prompt_tests(
     failed = total - passed - errors
     pass_rate = round(passed / total, 4) if total else 0.0
     avg_latency = round(sum(latencies) / len(latencies), 2) if latencies else None
-    total_tokens = sum(token_totals) if (token_totals and not has_missing_usage) else (
-        sum(token_totals) if token_totals else None
-    )
+    tokens_partial = bool(has_missing_usage)
+    total_tokens = sum(token_totals) if (token_totals and not has_missing_usage) else None
 
     notes: list[str] = []
     if has_missing_usage:
-        notes.append("One or more responses did not include provider token usage; totals may be partial or unavailable.")
+        notes.append(
+            "One or more responses did not include provider token usage; total_tokens is omitted (tokens_partial=True)."
+        )
+    if failover_sources:
+        notes.append(f"Failover occurred during execution from: {', '.join(failover_sources)}.")
+    if len(observed_providers_models) > 1:
+        pairs = ", ".join(f"{p}/{m}" for p, m in sorted(observed_providers_models))
+        notes.append(f"Multiple provider/model pairs responded during this run: {pairs}.")
     notes.append("No pricing estimates are calculated because provider tariffs change independently.")
 
     return TestRunReport(
@@ -164,6 +197,7 @@ async def run_prompt_tests(
         pass_rate=pass_rate,
         avg_latency_ms=avg_latency,
         total_tokens=total_tokens,
+        tokens_partial=tokens_partial,
         results=results,
         notes=notes,
     )

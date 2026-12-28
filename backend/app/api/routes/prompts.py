@@ -16,7 +16,8 @@ from app.api.models import (
     OptimizePromptResponse,
     RoutingInfo,
 )
-from app.core.auth import ClerkUser, clerk_user_id_to_uuid, get_optional_user
+from app.api.routes._helpers import is_missing_user_id_column_error, verify_project_owner
+from app.core.auth import ClerkUser, get_optional_user
 from app.core.config import get_settings
 from app.core.rate_limit import limiter
 from app.core.security import validate_uuid
@@ -61,15 +62,10 @@ async def optimize_prompt(
                 detail="Database service is not configured for project access.",
             )
         try:
-            project = await supabase.get_project(project_uuid)
+            project = await verify_project_owner(supabase, project_uuid, user.id)
         except ValueError:
             raise HTTPException(status_code=500, detail="Database configuration error.")
-
-        if not project:
-            raise HTTPException(status_code=404, detail="Project not found")
-        if project.get("user_id") != clerk_user_id_to_uuid(user.id):
-            raise HTTPException(status_code=403, detail="Access denied")
-        verified_project_id = project_uuid
+        verified_project_id = project["id"]
 
     # Run the multi-agent optimization graph
     result = await run_prompt_optimization(
@@ -114,7 +110,7 @@ async def optimize_prompt(
                 except Exception as cap_err:
                     logger.warning("Failed to enforce history cap (%s)", type(cap_err).__name__)
             except Exception as v2_err:
-                if "user_id" in str(v2_err) and verified_project_id:
+                if is_missing_user_id_column_error(v2_err) and verified_project_id:
                     # Fallback for v1 schema without user_id column on prompt_history
                     await supabase.save_prompt_history(
                         project_id=verified_project_id,
@@ -179,8 +175,19 @@ async def analyze_prompt(
 
     supervisor = get_supervisor()
     routing = await supervisor.classify(payload.prompt, payload.goal)
-    if routing.get("error_code") == "missing_api_key":
-        raise HTTPException(status_code=503, detail=routing["reasoning"])
+    if routing.get("error_code"):
+        status_code = routing.get("status_code") or 502
+        retry_after = routing.get("retry_after_seconds")
+        headers = (
+            {"Retry-After": str(max(1, math.ceil(retry_after)))}
+            if retry_after is not None
+            else None
+        )
+        raise HTTPException(
+            status_code=status_code,
+            detail=routing["reasoning"],
+            headers=headers,
+        )
 
     return {
         "prompt": payload.prompt,

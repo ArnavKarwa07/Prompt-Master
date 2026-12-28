@@ -7,7 +7,7 @@ import math
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.core.config import get_settings
 from app.core.rate_limit import limiter
@@ -50,7 +50,7 @@ class LintRequest(BaseModel):
 class BuildRequest(BaseModel):
     requirements: PromptRequirements
     refine_with_llm: bool = False
-    model_override: Optional[str] = None
+    model_override: Optional[str] = Field(default=None, max_length=120)
 
 
 class ImproveRequest(BaseModel):
@@ -60,7 +60,7 @@ class ImproveRequest(BaseModel):
     constraints_to_preserve: Optional[list[str]] = None
     declared_variables: Optional[list[str]] = None
     context_text: Optional[str] = Field(default=None, max_length=50000)
-    model_override: Optional[str] = None
+    model_override: Optional[str] = Field(default=None, max_length=120)
 
     @field_validator("prompt")
     @classmethod
@@ -76,7 +76,7 @@ class EvaluateRequest(BaseModel):
     rubric_id: str = "general"
     custom_rubric: Optional[RubricDefinition] = None
     use_model: bool = True
-    model_override: Optional[str] = None
+    model_override: Optional[str] = Field(default=None, max_length=120)
     declared_variables: Optional[list[str]] = None
     context_text: Optional[str] = Field(default=None, max_length=50000)
 
@@ -86,6 +86,9 @@ class EvaluateRequest(BaseModel):
         if not v.strip():
             raise ValueError("Prompt must not be empty or whitespace only")
         return v
+
+
+_MAX_COMPARE_EXECUTIONS = 30
 
 
 class CompareRequest(BaseModel):
@@ -104,15 +107,23 @@ class CompareRequest(BaseModel):
             raise ValueError("Objective must not be empty or whitespace only")
         return v
 
+    @model_validator(mode="after")
+    def cap_execution_matrix(self) -> "CompareRequest":
+        if self.test_cases and len(self.candidates) * len(self.test_cases) > _MAX_COMPARE_EXECUTIONS:
+            raise ValueError(
+                f"Too many executions: len(candidates) * len(test_cases) must be <= {_MAX_COMPARE_EXECUTIONS}"
+            )
+        return self
+
 
 class TestRunRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=50000)
     test_cases: list[TestCase] = Field(..., min_length=1, max_length=20)
-    prompt_label: str = "candidate"
-    system_prompt: Optional[str] = None
+    prompt_label: str = Field(default="candidate", max_length=120)
+    system_prompt: Optional[str] = Field(default=None, max_length=20000)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     max_tokens: Optional[int] = Field(default=None, gt=0)
-    model_override: Optional[str] = None
+    model_override: Optional[str] = Field(default=None, max_length=120)
 
 
 class RenderTemplateRequest(BaseModel):
@@ -155,6 +166,10 @@ def _get_analyze_limit() -> str:
 
 def _get_toolkit_read_limit() -> str:
     return get_settings().rate_limit_toolkit_read
+
+
+def _get_execution_limit() -> str:
+    return "5/minute"
 
 
 def _provider_error_to_http(exc: ProviderError) -> HTTPException:
@@ -250,7 +265,7 @@ async def api_evaluate_prompt(request: Request, payload: EvaluateRequest):
 
 
 @router.post("/compare")
-@limiter.limit(_get_optimize_limit)
+@limiter.limit(_get_execution_limit)
 async def api_compare_prompts(request: Request, payload: CompareRequest):
     """Compare two or more prompt candidates structurally and optionally with test cases."""
     try:
@@ -275,7 +290,7 @@ async def api_compare_prompts(request: Request, payload: CompareRequest):
 
 
 @router.post("/test")
-@limiter.limit(_get_optimize_limit)
+@limiter.limit(_get_execution_limit)
 async def api_run_tests(request: Request, payload: TestRunRequest):
     """Run prompt test cases against the configured inference provider."""
     try:

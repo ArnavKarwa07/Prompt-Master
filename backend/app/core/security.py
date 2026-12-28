@@ -2,6 +2,7 @@
 Security & Input Validation Helpers
 Handles UUID validation and upload filename sanitization.
 """
+import hashlib
 from pathlib import Path
 import re
 import uuid
@@ -31,7 +32,14 @@ def sanitize_filename(filename: str, max_length: int = 120) -> str:
         raise HTTPException(status_code=400, detail="Invalid filename")
 
     # Preserve extension while sanitizing characters
-    stem = _SAFE_FILENAME_RE.sub("_", Path(base).stem).strip("._") or "file"
+    original_stem = Path(base).stem
+    stem = _SAFE_FILENAME_RE.sub("_", original_stem).strip("._")
+    if not stem:
+        if original_stem.lower() == "file":
+            stem = "file"
+        else:
+            short_hash = hashlib.sha256(original_stem.encode("utf-8")).hexdigest()[:8]
+            stem = f"file_{short_hash}"
     suffix = _SAFE_FILENAME_RE.sub("", Path(base).suffix.lower())
 
     max_stem_len = max(1, max_length - len(suffix))

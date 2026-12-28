@@ -46,6 +46,7 @@ async def improve_prompt(
         context_text=context_text,
     )
 
+    dropped_findings = max(0, len(original_lint.findings) - 12)
     findings_summary = "\n".join(
         f"- [{f.severity}/{f.kind}] {f.rule}: {f.explanation} (Fix: {f.suggested_fix})"
         for f in original_lint.findings[:12]
@@ -53,7 +54,9 @@ async def improve_prompt(
 
     preserve_block = ""
     if constraints_to_preserve:
-        preserve_lines = "\n".join(f"- {c}" for c in constraints_to_preserve if c.strip())
+        preserve_lines = "\n".join(
+            f"- {sanitize_untrusted_text(c)}" for c in constraints_to_preserve if c.strip()
+        )
         if preserve_lines:
             preserve_block = f"\nEXPLICIT CONSTRAINTS TO PRESERVE:\n{preserve_lines}\n"
 
@@ -65,7 +68,9 @@ async def improve_prompt(
         )
 
     context_block = ""
+    context_truncated = False
     if context_text and context_text.strip():
+        context_truncated = len(context_text) > 6000
         safe_ctx = sanitize_untrusted_text(context_text[:6000])
         context_block = (
             f"\n<context>\n{safe_ctx}\n</context>\n"
@@ -115,7 +120,14 @@ Respond with ONLY valid JSON:
     )
 
     parsed = extract_json_object(llm_resp.content)
-    optimized = str(parsed.get("optimized_prompt") or "").strip()
+    raw_opt = parsed.get("optimized_prompt")
+    if raw_opt is None:
+        raise ValueError("LLM returned an empty optimized_prompt field")
+    if not isinstance(raw_opt, str):
+        raise ValueError(
+            f"LLM returned non-string optimized_prompt field (got {type(raw_opt).__name__})"
+        )
+    optimized = raw_opt.strip()
     if not optimized:
         raise ValueError("LLM returned an empty optimized_prompt field")
 
@@ -124,14 +136,28 @@ Respond with ONLY valid JSON:
     changes_made = [str(x).strip() for x in raw_changes if str(x).strip()] if isinstance(raw_changes, list) else []
     raw_assumptions = parsed.get("assumptions")
     assumptions = [str(x).strip() for x in raw_assumptions if str(x).strip()] if isinstance(raw_assumptions, list) else []
+    if context_truncated:
+        assumptions.append("Context text was truncated to the first 6000 characters for optimization.")
+    if dropped_findings > 0:
+        assumptions.append(
+            f"{dropped_findings} lower-priority lint finding(s) beyond the first 12 were omitted from the optimizer prompt."
+        )
 
+    post_declared = (
+        declared_variables
+        if declared_variables is not None
+        else (original_lint.detected_variables or None)
+    )
     optimized_lint = lint_prompt(
         optimized,
         objective=goal,
         task_type=task_type,
-        declared_variables=declared_variables,
+        declared_variables=post_declared,
         context_text=context_text,
     )
+
+    meta = getattr(llm_resp, "metadata", None) or {}
+    failover_from = meta.get("fallback_from") if isinstance(meta, dict) else None
 
     return OptimizationResult(
         original_prompt=original,
@@ -144,6 +170,8 @@ Respond with ONLY valid JSON:
         optimized_lint=optimized_lint,
         provider=llm_resp.provider,
         model=llm_resp.model,
+        failover_from=failover_from,
+        latency_ms=llm_resp.latency_ms,
         assumptions=assumptions,
         token_delta=estimate_tokens(optimized) - estimate_tokens(original),
         usage=llm_resp.usage,

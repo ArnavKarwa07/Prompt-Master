@@ -45,6 +45,7 @@ _ISOLATED_ENV_VARS = (
 for _var in _ISOLATED_ENV_VARS:
     os.environ.pop(_var, None)
 
+from app.agents import clear_agent_cache  # noqa: E402
 from app.core.config import Settings, get_settings  # noqa: E402
 from app.graph.rag_node import reset_rag_node  # noqa: E402
 from app.graph.supervisor import reset_supervisor  # noqa: E402
@@ -59,9 +60,11 @@ def reset_singletons(monkeypatch):
     for var in _ISOLATED_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
     get_settings.cache_clear()
+    clear_agent_cache()
     reset_supervisor()
     reset_rag_node()
     yield
     get_settings.cache_clear()
+    clear_agent_cache()
     reset_supervisor()
     reset_rag_node()

@@ -20,8 +20,7 @@ from promptmaster.core.config import (
 _DEFAULT_CORS_ORIGINS = (
     "http://localhost:3000,"
     "http://127.0.0.1:3000,"
-    "https://prompt-master-sepia.vercel.app,"
-    "https://prompt-master-tbkm.onrender.com"
+    "https://prompt-master-sepia.vercel.app"
 )
 
 
@@ -140,7 +139,8 @@ class Settings(BaseSettings):
 
     @property
     def _resolved_gemini_key(self) -> Optional[str]:
-        key = self.gemini_api_key or os.getenv("GEMINI_API_KEY")
+        # Real process environment variables must always take precedence over .env values.
+        key = os.getenv("GEMINI_API_KEY") or self.gemini_api_key
         if not key or key.strip() in ("", "your_gemini_api_key_here"):
             return None
         return key.strip()

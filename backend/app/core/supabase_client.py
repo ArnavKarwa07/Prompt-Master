@@ -3,9 +3,12 @@ Supabase Client Module
 Handles connection to Supabase for database, pgvector, and storage operations.
 """
 import asyncio
+from collections import OrderedDict
 from functools import lru_cache
 import logging
+import time
 from typing import Optional
+import weakref
 
 from supabase import Client, create_client
 
@@ -13,6 +16,17 @@ from app.core.auth import clerk_user_id_to_uuid
 from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
+
+_PROMPT_TEXT_LEGACY_LIMIT = 1000
+_OPTIMIZED_PROMPT_LEGACY_LIMIT = 2000
+_STORAGE_LIST_PAGE_SIZE = 100
+_CHUNK_CACHE_MAX_ENTRIES = 128
+_KB_EMPTY_TTL_SECONDS = 600.0
+_KB_NONEMPTY_TTL_SECONDS = 60.0
+
+_VERIFIED_BUCKETS: "weakref.WeakKeyDictionary[object, set[str]]" = weakref.WeakKeyDictionary()
+_KB_VECTOR_CACHE: "weakref.WeakKeyDictionary[object, tuple[bool, float]]" = weakref.WeakKeyDictionary()
+_FILE_CHUNK_CACHE: "OrderedDict[tuple[object, str, str, object, object], list[dict]]" = OrderedDict()
 
 
 @lru_cache()
@@ -38,6 +52,56 @@ class SupabaseService:
     def __init__(self, client: Optional[Client] = None):
         self.client = client if client is not None else get_supabase_client()
         self.settings = get_settings()
+        self._bucket_verified = False
+
+    def _client_cache_key(self) -> object:
+        return id(self.client)
+
+    def _is_bucket_verified(self) -> bool:
+        if self._bucket_verified:
+            return True
+        try:
+            verified = _VERIFIED_BUCKETS.get(self.client)
+            return bool(verified and self.settings.storage_bucket in verified)
+        except TypeError:
+            return False
+
+    def _mark_bucket_verified(self) -> None:
+        self._bucket_verified = True
+        try:
+            _VERIFIED_BUCKETS.setdefault(self.client, set()).add(self.settings.storage_bucket)
+        except TypeError:
+            pass
+
+    def _invalidate_chunk_cache(self, project_id: str, file_name: Optional[str] = None) -> None:
+        ck = self._client_cache_key()
+        keys_to_drop = [
+            k
+            for k in _FILE_CHUNK_CACHE
+            if k[0] == ck and k[1] == project_id and (file_name is None or k[2] == file_name)
+        ]
+        for k in keys_to_drop:
+            _FILE_CHUNK_CACHE.pop(k, None)
+
+    def _invalidate_kb_cache(self) -> None:
+        try:
+            _KB_VECTOR_CACHE.pop(self.client, None)
+        except TypeError:
+            pass
+
+    def _warn_if_truncated(self, prompt_text: str, optimized_prompt: str | None) -> None:
+        if len(prompt_text) > _PROMPT_TEXT_LEGACY_LIMIT:
+            logger.warning(
+                "prompt_text length (%d) exceeds legacy VARCHAR(%d) limit; apply migration-v3.sql to store full text",
+                len(prompt_text),
+                _PROMPT_TEXT_LEGACY_LIMIT,
+            )
+        if optimized_prompt and len(optimized_prompt) > _OPTIMIZED_PROMPT_LEGACY_LIMIT:
+            logger.warning(
+                "optimized_prompt length (%d) exceeds legacy VARCHAR(%d) limit; apply migration-v3.sql to store full text",
+                len(optimized_prompt),
+                _OPTIMIZED_PROMPT_LEGACY_LIMIT,
+            )
 
     def _db_user_id(self, clerk_user_id: str) -> str:
         """Map Clerk user ID string to a stable UUIDv5 for DB keys."""
@@ -185,6 +249,7 @@ class SupabaseService:
             await asyncio.to_thread(
                 self.client.table("projects").delete().eq("id", project_id).execute
             )
+            self._invalidate_chunk_cache(project_id)
             return True
         except Exception as e:
             msg = str(e)
@@ -203,16 +268,21 @@ class SupabaseService:
         optimized_prompt: str | None = None,
     ) -> dict:
         """Save a prompt to history (v1 schema compatibility)."""
+        self._warn_if_truncated(prompt_text, optimized_prompt)
         try:
             result = await asyncio.to_thread(
                 self.client.table("prompt_history")
                 .insert(
                     {
                         "project_id": project_id,
-                        "prompt_text": prompt_text[:1000],
+                        "prompt_text": prompt_text[:_PROMPT_TEXT_LEGACY_LIMIT],
                         "agent_used": agent_used,
                         "score": score,
-                        "optimized_prompt": optimized_prompt[:2000] if optimized_prompt else None,
+                        "optimized_prompt": (
+                            optimized_prompt[:_OPTIMIZED_PROMPT_LEGACY_LIMIT]
+                            if optimized_prompt
+                            else None
+                        ),
                     }
                 )
                 .execute
@@ -289,7 +359,7 @@ class SupabaseService:
                 .in_("id", ids_to_delete)
                 .execute
             )
-            return len(del_result.data or ids_to_delete)
+            return len(del_result.data) if del_result.data is not None else 0
         except Exception as e:
             msg = str(e)
             logger.error("Error enforcing global prompt cap: %s", type(e).__name__)
@@ -309,16 +379,21 @@ class SupabaseService:
         user_email: str = "",
     ) -> dict:
         """Save a prompt to history with direct user_id (project_id optional)."""
+        self._warn_if_truncated(prompt_text, optimized_prompt)
         try:
             db_user_id = self._db_user_id(user_id)
             await self.ensure_user(user_id, user_email)
 
             record: dict = {
                 "user_id": db_user_id,
-                "prompt_text": prompt_text[:1000],
+                "prompt_text": prompt_text[:_PROMPT_TEXT_LEGACY_LIMIT],
                 "agent_used": agent_used,
                 "score": score,
-                "optimized_prompt": optimized_prompt[:2000] if optimized_prompt else None,
+                "optimized_prompt": (
+                    optimized_prompt[:_OPTIMIZED_PROMPT_LEGACY_LIMIT]
+                    if optimized_prompt
+                    else None
+                ),
             }
             if project_id:
                 record["project_id"] = project_id
@@ -387,10 +462,10 @@ class SupabaseService:
             ids_to_delete = [r["id"] for r in rows[cap:]]
             if not ids_to_delete:
                 return 0
-            await asyncio.to_thread(
+            del_result = await asyncio.to_thread(
                 self.client.table("prompt_history").delete().in_("id", ids_to_delete).execute
             )
-            return len(ids_to_delete)
+            return len(del_result.data) if del_result.data is not None else 0
         except Exception as e:
             msg = str(e)
             logger.error("Error enforcing global prompt cap v2: %s", type(e).__name__)
@@ -399,6 +474,35 @@ class SupabaseService:
             raise
 
     # ============ Knowledge Vector Operations ============
+    async def has_knowledge_vectors(self) -> bool:
+        """Cached check whether knowledge_vectors contains at least one row."""
+        now = time.monotonic()
+        try:
+            cached = _KB_VECTOR_CACHE.get(self.client)
+            if cached is not None and cached[1] > now:
+                return cached[0]
+        except TypeError:
+            pass
+
+        try:
+            result = await asyncio.to_thread(
+                self.client.table("knowledge_vectors").select("id").limit(1).execute
+            )
+            has_rows = bool(result.data)
+            ttl = _KB_NONEMPTY_TTL_SECONDS if has_rows else _KB_EMPTY_TTL_SECONDS
+            try:
+                _KB_VECTOR_CACHE[self.client] = (has_rows, now + ttl)
+            except TypeError:
+                pass
+            return has_rows
+        except Exception as e:
+            logger.warning("Knowledge vector existence check failed (%s)", type(e).__name__)
+            try:
+                _KB_VECTOR_CACHE[self.client] = (False, now + _KB_EMPTY_TTL_SECONDS)
+            except TypeError:
+                pass
+            return False
+
     async def store_vectors(
         self,
         embeddings: list[list[float]],
@@ -418,6 +522,7 @@ class SupabaseService:
             result = await asyncio.to_thread(
                 self.client.table("knowledge_vectors").insert(records).execute
             )
+            self._invalidate_kb_cache()
             return result.data or []
         except Exception as e:
             msg = str(e)
@@ -434,6 +539,7 @@ class SupabaseService:
                     "id", "00000000-0000-0000-0000-000000000000"
                 ).execute
             )
+            self._invalidate_kb_cache()
         except Exception as e:
             logger.error("Error clearing knowledge vectors: %s", type(e).__name__)
             raise
@@ -471,15 +577,7 @@ class SupabaseService:
         file_size_bytes: int,
         processed: bool = False,
     ) -> dict | None:
-        """Record or update metadata in the project_context table."""
-        existing = await asyncio.to_thread(
-            self.client.table("project_context")
-            .select("id")
-            .eq("project_id", project_id)
-            .eq("file_name", file_name)
-            .limit(1)
-            .execute
-        )
+        """Atomically record or update metadata in the project_context table."""
         payload = {
             "project_id": project_id,
             "storage_path": storage_path,
@@ -488,20 +586,42 @@ class SupabaseService:
             "file_size_bytes": file_size_bytes,
             "processed": processed,
         }
-        if existing.data:
-            record_id = existing.data[0]["id"]
+        try:
             res = await asyncio.to_thread(
                 self.client.table("project_context")
-                .update(payload)
-                .eq("id", record_id)
+                .upsert(payload, on_conflict="project_id,file_name")
                 .execute
             )
             return res.data[0] if res.data else None
+        except Exception as upsert_err:
+            err_msg = str(upsert_err).lower()
+            if "no unique" not in err_msg and "42p10" not in err_msg and "on conflict" not in err_msg:
+                raise
+            logger.warning(
+                "project_context lacks UNIQUE(project_id, file_name); falling back to select+update (apply migration-v3.sql)"
+            )
+            existing = await asyncio.to_thread(
+                self.client.table("project_context")
+                .select("id")
+                .eq("project_id", project_id)
+                .eq("file_name", file_name)
+                .limit(1)
+                .execute
+            )
+            if existing.data:
+                record_id = existing.data[0]["id"]
+                res = await asyncio.to_thread(
+                    self.client.table("project_context")
+                    .update(payload)
+                    .eq("id", record_id)
+                    .execute
+                )
+                return res.data[0] if res.data else None
 
-        res = await asyncio.to_thread(
-            self.client.table("project_context").insert(payload).execute
-        )
-        return res.data[0] if res.data else None
+            res = await asyncio.to_thread(
+                self.client.table("project_context").insert(payload).execute
+            )
+            return res.data[0] if res.data else None
 
     async def delete_project_context_record(self, project_id: str, file_name: str) -> None:
         """Delete metadata record for a specific file from project_context."""
@@ -514,11 +634,13 @@ class SupabaseService:
                 .execute
             )
         except Exception as e:
-            logger.debug("Skipping project_context delete (%s)", type(e).__name__)
+            logger.warning("Failed deleting project_context record (%s)", type(e).__name__)
 
     # ============ Storage Operations ============
     async def ensure_bucket_exists(self) -> bool:
-        """Ensure the private storage bucket exists, creating it if missing."""
+        """Ensure the private storage bucket exists, caching success."""
+        if self._is_bucket_verified():
+            return True
         try:
             buckets = await asyncio.to_thread(self.client.storage.list_buckets)
             bucket_names = [b.name for b in buckets]
@@ -530,6 +652,7 @@ class SupabaseService:
                     self.settings.storage_bucket,
                     options={"public": False},
                 )
+            self._mark_bucket_verified()
             return True
         except Exception as e:
             logger.error("Error ensuring bucket exists: %s", type(e).__name__)
@@ -547,6 +670,10 @@ class SupabaseService:
                 file_content,
                 {"content-type": "application/octet-stream", "upsert": "true"},
             )
+            # Invalidate any cached chunks for the replaced file
+            parts = file_path.split("/", 1)
+            if len(parts) == 2:
+                self._invalidate_chunk_cache(parts[0], parts[1])
             return storage_path
         except Exception as e:
             error_msg = str(e)
@@ -578,13 +705,15 @@ class SupabaseService:
             raise
 
     async def delete_file(self, storage_path: str) -> bool:
-        """Delete a file from storage."""
+        """Delete a file from storage, returning True when a file was actually removed."""
         try:
-            await asyncio.to_thread(
+            result = await asyncio.to_thread(
                 self.client.storage.from_(self.settings.storage_bucket).remove,
                 [storage_path],
             )
-            return True
+            if isinstance(result, list):
+                return len(result) > 0
+            return bool(result)
         except Exception as e:
             msg = str(e)
             logger.error("Error deleting file: %s", type(e).__name__)
@@ -596,40 +725,51 @@ class SupabaseService:
         """Delete a project file from storage, its vectors, and metadata record."""
         db_user_id = self._db_user_id(user_id)
         storage_path = f"{db_user_id}/{project_id}/{file_name}"
-        await self.delete_file(storage_path)
+        deleted = await self.delete_file(storage_path)
+        self._invalidate_chunk_cache(project_id, file_name)
+        if not deleted:
+            return False
         try:
             await self.delete_user_context_vectors_for_file(user_id, project_id, file_name)
         except Exception as e:
-            logger.debug("Skipping vector deletion (%s)", type(e).__name__)
+            logger.warning("Failed deleting vectors for %s (%s)", file_name, type(e).__name__)
         await self.delete_project_context_record(project_id, file_name)
         return True
 
     async def list_project_files(self, user_id: str, project_id: str) -> list[dict]:
-        """List all files uploaded for a user's project."""
+        """List all files uploaded for a user's project (paginated)."""
         try:
             db_user_id = self._db_user_id(user_id)
             storage_prefix = f"{db_user_id}/{project_id}"
-            files = await asyncio.to_thread(
-                self.client.storage.from_(self.settings.storage_bucket).list,
-                storage_prefix,
-            )
-
             results: list[dict] = []
-            for f in files or []:
-                name = f.get("name")
-                if not name or name == ".emptyFolderPlaceholder":
-                    continue
-                # Skip nested virtual folders (id is None in Supabase Storage list response)
-                if f.get("id") is None and not f.get("metadata"):
-                    continue
-                results.append(
-                    {
-                        "name": name,
-                        "size": (f.get("metadata") or {}).get("size", 0),
-                        "created_at": f.get("created_at"),
-                        "path": f"{storage_prefix}/{name}",
-                    }
+            offset = 0
+
+            while True:
+                page = await asyncio.to_thread(
+                    self.client.storage.from_(self.settings.storage_bucket).list,
+                    storage_prefix,
+                    {"limit": _STORAGE_LIST_PAGE_SIZE, "offset": offset},
                 )
+                batch = page or []
+                for f in batch:
+                    name = f.get("name")
+                    if not name or name == ".emptyFolderPlaceholder":
+                        continue
+                    # Skip nested virtual folders (id is None in Supabase Storage list response)
+                    if f.get("id") is None and not f.get("metadata"):
+                        continue
+                    results.append(
+                        {
+                            "name": name,
+                            "size": (f.get("metadata") or {}).get("size", 0),
+                            "created_at": f.get("created_at"),
+                            "path": f"{storage_prefix}/{name}",
+                        }
+                    )
+                if len(batch) < _STORAGE_LIST_PAGE_SIZE:
+                    break
+                offset += _STORAGE_LIST_PAGE_SIZE
+
             return results
         except Exception as e:
             logger.warning("Error listing project files: %s", type(e).__name__)
@@ -653,7 +793,7 @@ class SupabaseService:
         query: str = "",
         max_files: int = 8,
     ) -> list[dict]:
-        """Download, extract, and chunk supported project files for fallback retrieval."""
+        """Download, extract, and chunk supported project files concurrently with caching."""
         from app.services.ingestion import FileIngestionService
 
         ingestion = FileIngestionService(supabase=self)
@@ -661,36 +801,68 @@ class SupabaseService:
         if not files:
             return []
 
-        all_chunks: list[dict] = []
-        for file_info in files[:max_files]:
-            file_path = file_info.get("path")
-            file_name = file_info.get("name", "")
-            if not file_path or not file_name:
-                continue
-            if ingestion.get_extension(file_name) not in ingestion.SUPPORTED_EXTENSIONS:
-                continue
+        eligible = [
+            f
+            for f in files[:max_files]
+            if f.get("path")
+            and f.get("name")
+            and ingestion.get_extension(f["name"]) in ingestion.SUPPORTED_EXTENSIONS
+        ]
+        if not eligible:
+            return []
 
-            content = await self.get_file_content(file_path)
+        client_key = self._client_cache_key()
+        max_chunks = self.settings.max_chunks_per_file
+        sem = asyncio.Semaphore(4)
+
+        async def _load_one(file_info: dict) -> list[dict]:
+            file_path = file_info["path"]
+            file_name = file_info["name"]
+            cache_key = (
+                client_key,
+                project_id,
+                file_name,
+                file_info.get("size"),
+                file_info.get("created_at"),
+            )
+            cached = _FILE_CHUNK_CACHE.get(cache_key)
+            if cached is not None:
+                _FILE_CHUNK_CACHE.move_to_end(cache_key)
+                return cached
+
+            async with sem:
+                content = await self.get_file_content(file_path)
             if not content:
-                continue
+                return []
 
             try:
-                text = ingestion.extract_text(content, file_name)
+                text = await asyncio.to_thread(ingestion.extract_text, content, file_name)
                 if not text.strip():
-                    continue
-                chunks = ingestion.chunk_text(text, max_chunks=20)
-                for idx, chunk in enumerate(chunks):
-                    all_chunks.append(
-                        {
-                            "file_name": file_name,
-                            "content_text": chunk,
-                            "chunk_index": idx,
-                        }
-                    )
+                    return []
+                chunks = await asyncio.to_thread(
+                    ingestion.chunk_text, text, max_chunks=max_chunks
+                )
+                records = [
+                    {
+                        "file_name": file_name,
+                        "content_text": chunk,
+                        "chunk_index": idx,
+                    }
+                    for idx, chunk in enumerate(chunks)
+                ]
+                _FILE_CHUNK_CACHE[cache_key] = records
+                _FILE_CHUNK_CACHE.move_to_end(cache_key)
+                while len(_FILE_CHUNK_CACHE) > _CHUNK_CACHE_MAX_ENTRIES:
+                    _FILE_CHUNK_CACHE.popitem(last=False)
+                return records
             except Exception as e:
                 logger.warning("Failed to extract context from %s (%s)", file_name, type(e).__name__)
-                continue
+                return []
 
+        per_file_chunks = await asyncio.gather(*(_load_one(f) for f in eligible))
+        all_chunks: list[dict] = []
+        for file_chunks in per_file_chunks:
+            all_chunks.extend(file_chunks)
         return all_chunks
 
     async def get_project_context_text(

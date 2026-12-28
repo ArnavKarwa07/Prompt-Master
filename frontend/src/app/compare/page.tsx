@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Scale,
   Loader2,
@@ -132,10 +132,13 @@ export default function ComparePage() {
   const [promptA, setPromptA] = useState("");
   const [promptB, setPromptB] = useState("");
   const [testCasesJson, setTestCasesJson] = useState("");
+  const [useModelEval, setUseModelEval] = useState(false);
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [errorField, setErrorField] = useState<"fields" | "tests" | null>(null);
   const [isRunning, setIsRunning] = useState(false);
   const [report, setReport] = useState<ComparisonReport | null>(null);
+  const reqIdRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -159,6 +162,9 @@ export default function ComparePage() {
     });
     return () => {
       active = false;
+      reqIdRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
     };
   }, []);
 
@@ -233,13 +239,29 @@ export default function ComparePage() {
   };
 
   const resetAll = () => {
+    reqIdRef.current += 1;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setIsRunning(false);
     setObjective("");
     setPromptA("");
     setPromptB("");
     setTestCasesJson("");
+    setUseModelEval(false);
     setFieldError(null);
     setErrorField(null);
     setReport(null);
+    if (typeof window !== "undefined" && window.location.hash) {
+      try {
+        window.history.replaceState(
+          null,
+          "",
+          window.location.pathname + window.location.search
+        );
+      } catch {
+        // ignore history update failure
+      }
+    }
   };
 
   const handleCompare = async () => {
@@ -273,24 +295,41 @@ export default function ComparePage() {
       }
     }
 
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const reqId = ++reqIdRef.current;
+
     setFieldError(null);
     setErrorField(null);
     setIsRunning(true);
     try {
-      const res = await api.comparePrompts({
-        objective: objective.trim(),
-        rubric_id: rubricId,
-        candidates: [
-          { label: "Candidate A", prompt: promptA },
-          { label: "Candidate B", prompt: promptB },
-        ],
-        test_cases: parsedCases,
-      });
+      const res = await api.comparePrompts(
+        {
+          objective: objective.trim(),
+          rubric_id: rubricId,
+          use_model_eval: useModelEval,
+          candidates: [
+            { label: "Candidate A", prompt: promptA },
+            { label: "Candidate B", prompt: promptB },
+          ],
+          test_cases: parsedCases,
+        },
+        controller.signal
+      );
+      if (reqId !== reqIdRef.current) return;
       setReport(res);
     } catch (err) {
+      if (reqId !== reqIdRef.current) return;
+      if (err instanceof DOMException && err.name === "AbortError") return;
       toast.error(formatCompareError(err, "Comparison failed."));
     } finally {
-      setIsRunning(false);
+      if (reqId === reqIdRef.current) {
+        setIsRunning(false);
+      }
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
     }
   };
 
@@ -539,25 +578,45 @@ export default function ComparePage() {
                 </p>
               )}
 
-              <div className="pt-2 border-t border-black flex flex-wrap items-center gap-4">
-                <button
-                  type="button"
-                  disabled={isRunning}
-                  onClick={handleCompare}
-                  className="slush-cta min-h-[44px] px-6 rounded-full bg-[#000000] text-[#ffffff] border border-black text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-55 cursor-pointer"
-                >
-                  {isRunning ? (
-                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <Scale className="h-4 w-4" aria-hidden="true" />
-                  )}
-                  {testCasesJson.trim()
-                    ? "Compare + run tests"
-                    : "Compare structurally (no LLM)"}
-                </button>
-                <span className="text-sm text-[#000000]">
-                  Structural checks never claim unmeasured runtime gains.
-                </span>
+              <div className="pt-2 border-t border-black space-y-4">
+                <label className="inline-flex items-center gap-2.5 text-sm font-semibold text-[#000000] cursor-pointer select-none min-h-[44px]">
+                  <input
+                    id="c-use-model-eval"
+                    type="checkbox"
+                    checked={useModelEval}
+                    onChange={(e) => setUseModelEval(e.target.checked)}
+                    className="h-4 w-4 accent-black border border-black rounded cursor-pointer"
+                  />
+                  <span>
+                    Include LLM-assisted rubric evaluation{" "}
+                    <span className="font-normal text-[#333333]">
+                      (requires configured provider)
+                    </span>
+                  </span>
+                </label>
+
+                <div className="flex flex-wrap items-center gap-4">
+                  <button
+                    type="button"
+                    disabled={isRunning}
+                    onClick={handleCompare}
+                    className="slush-cta min-h-[44px] px-6 rounded-full bg-[#000000] text-[#ffffff] border border-black text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-55 cursor-pointer"
+                  >
+                    {isRunning ? (
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Scale className="h-4 w-4" aria-hidden="true" />
+                    )}
+                    {testCasesJson.trim()
+                      ? "Compare + run tests"
+                      : useModelEval
+                      ? "Compare + model eval"
+                      : "Compare structurally (no LLM)"}
+                  </button>
+                  <span className="text-sm text-[#000000]">
+                    Structural checks never claim unmeasured runtime gains.
+                  </span>
+                </div>
               </div>
             </div>
           </div>

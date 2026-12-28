@@ -34,13 +34,14 @@ function buildContentSecurityPolicy(): string {
 
   const connectSrc = new Set<string>([
     "'self'",
-    "https://prompt-master-tbkm.onrender.com",
     "https://*.clerk.accounts.dev",
     "https://*.clerk.com",
     "https://clerk-telemetry.com",
   ]);
   if (apiOrigin) {
     connectSrc.add(apiOrigin);
+  } else {
+    connectSrc.add("https://prompt-master-tbkm.onrender.com");
   }
   if (isDev) {
     connectSrc.add("http://localhost:8000");
@@ -68,6 +69,9 @@ function buildContentSecurityPolicy(): string {
     "form-action 'self'",
     "frame-ancestors 'none'",
   ];
+  if (!isDev) {
+    directives.push("upgrade-insecure-requests");
+  }
 
   return directives.join("; ");
 }
@@ -86,6 +90,10 @@ const securityHeaders = [
     value: "DENY",
   },
   {
+    key: "Cross-Origin-Opener-Policy",
+    value: "same-origin-allow-popups",
+  },
+  {
     key: "Referrer-Policy",
     value: "strict-origin-when-cross-origin",
   },
@@ -93,10 +101,14 @@ const securityHeaders = [
     key: "Permissions-Policy",
     value: "camera=(), microphone=(), geolocation=()",
   },
-  {
-    key: "Strict-Transport-Security",
-    value: "max-age=31536000; includeSubDomains",
-  },
+  ...(isDev
+    ? []
+    : [
+        {
+          key: "Strict-Transport-Security",
+          value: "max-age=31536000; includeSubDomains",
+        },
+      ]),
 ];
 
 const nextConfig: NextConfig = {

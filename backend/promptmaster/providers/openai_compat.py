@@ -8,8 +8,11 @@ import asyncio
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import logging
+import math
+import random
 import time
 from typing import Any, Optional
+import weakref
 
 import httpx
 
@@ -18,9 +21,38 @@ from promptmaster.providers.base import LLMProvider, LLMRequest, LLMResponse, Pr
 
 logger = logging.getLogger(__name__)
 
+_ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
+_LOOP_CLIENTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[float, httpx.AsyncClient]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+async def close_shared_clients() -> None:
+    """Close any pooled httpx.AsyncClient instances bound to the current event loop."""
+    loop = asyncio.get_running_loop()
+    pool = _LOOP_CLIENTS.pop(loop, None)
+    if not pool:
+        return
+    for client in pool.values():
+        try:
+            if not client.is_closed:
+                await client.aclose()
+        except Exception:
+            pass
+
+
+def _get_pooled_client(timeout_seconds: float) -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    pool = _LOOP_CLIENTS.setdefault(loop, {})
+    client = pool.get(timeout_seconds)
+    if client is None or client.is_closed:
+        client = _ORIGINAL_ASYNC_CLIENT(timeout=timeout_seconds)
+        pool[timeout_seconds] = client
+    return client
+
 
 def _parse_retry_after(header_value: Optional[str]) -> Optional[float]:
-    """Parse an HTTP Retry-After header (seconds or HTTP-date) into non-negative seconds."""
+    """Parse an HTTP Retry-After header (seconds or HTTP-date) into non-negative finite seconds."""
     if not header_value:
         return None
     raw = header_value.strip()
@@ -28,6 +60,8 @@ def _parse_retry_after(header_value: Optional[str]) -> Optional[float]:
         return None
     try:
         seconds = float(raw)
+        if not math.isfinite(seconds):
+            return None
         return max(0.0, seconds)
     except ValueError:
         pass
@@ -36,6 +70,8 @@ def _parse_retry_after(header_value: Optional[str]) -> Optional[float]:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        if not math.isfinite(delta):
+            return None
         return max(0.0, delta)
     except (TypeError, ValueError, OverflowError):
         return None
@@ -91,7 +127,8 @@ class OpenAICompatibleProvider(LLMProvider):
         did_downgrade_format = False
         last_error: ProviderError | None = None
 
-        async with httpx.AsyncClient(timeout=self.config.timeout_seconds) as client:
+        async def _execute_with_client(client: httpx.AsyncClient) -> LLMResponse:
+            nonlocal attempt, did_downgrade_format, last_error, request
             while attempt < max_attempts:
                 start = time.perf_counter()
                 try:
@@ -130,8 +167,13 @@ class OpenAICompatibleProvider(LLMProvider):
                         retry_after_seconds=retry_after,
                     )
                     if attempt < max_attempts - 1:
-                        delay = retry_after if (retry_after is not None and retry_after <= 5.0) else (1.0 * (2**attempt))
-                        await asyncio.sleep(delay)
+                        base_delay = (
+                            min(10.0, retry_after)
+                            if retry_after is not None
+                            else min(10.0, 1.0 * (2**attempt))
+                        )
+                        jitter = random.uniform(0.0, 0.25)
+                        await asyncio.sleep(base_delay + jitter)
                         attempt += 1
                         continue
                     raise last_error
@@ -191,10 +233,19 @@ class OpenAICompatibleProvider(LLMProvider):
                         status_code=502,
                     )
 
+                metadata: dict[str, Any] = {}
                 try:
                     data = resp.json()
                     choice = data["choices"][0]
                     raw_content = choice["message"]["content"]
+                    finish_reason = choice.get("finish_reason")
+                    if raw_content is None and finish_reason == "length":
+                        metadata["empty_due_to_length"] = True
+                        logger.warning(
+                            "Provider '%s' (%s) returned null content with finish_reason='length'.",
+                            self.provider_name,
+                            model,
+                        )
                     if isinstance(raw_content, list):
                         parts: list[str] = []
                         for item in raw_content:
@@ -207,7 +258,6 @@ class OpenAICompatibleProvider(LLMProvider):
                         content = raw_content
                     else:
                         content = str(raw_content or "")
-                    finish_reason = choice.get("finish_reason")
                 except Exception as exc:
                     raise ProviderError(
                         code="malformed_response",
@@ -234,6 +284,15 @@ class OpenAICompatibleProvider(LLMProvider):
                     latency_ms=latency_ms,
                     usage=usage,
                     raw_finish_reason=finish_reason,
+                    metadata=metadata,
                 )
 
-        raise last_error or ProviderError("upstream_error", "LLM request failed", 502)
+            raise last_error or ProviderError("upstream_error", "LLM request failed", 502)
+
+        # Reuse a per-event-loop pooled client only when httpx.AsyncClient has not been monkeypatched.
+        if httpx.AsyncClient is _ORIGINAL_ASYNC_CLIENT:
+            client = _get_pooled_client(self.config.timeout_seconds)
+            return await _execute_with_client(client)
+
+        async with httpx.AsyncClient(timeout=self.config.timeout_seconds) as client:
+            return await _execute_with_client(client)

@@ -3,6 +3,7 @@ File Ingestion Service
 Handles validation, text extraction, token-based chunking with overlap,
 embedding generation, and storage in Supabase Storage / pgvector.
 """
+import asyncio
 import io
 import logging
 from pathlib import Path
@@ -20,6 +21,10 @@ from app.services.embeddings import EmbeddingError, EmbeddingService, get_embedd
 from app.services.retrieval import _get_encoding
 
 logger = logging.getLogger(__name__)
+
+MAX_DOCX_UNCOMPRESSED_BYTES = 25 * 1024 * 1024  # 25 MB zip-bomb guard
+MAX_PDF_PAGES = 100
+MAX_EXTRACTED_TEXT_CHARS = 500_000
 
 TEXT_EXTENSIONS = frozenset({
     ".txt", ".md", ".csv", ".json", ".py", ".js", ".ts",
@@ -111,16 +116,36 @@ class FileIngestionService:
         return content.decode("utf-8", errors="ignore")
 
     def _extract_pdf(self, content: bytes) -> str:
-        """Extract text from a PDF file, raising ValueError for corrupt/encrypted files."""
+        """Extract text from a PDF file with page and text-size caps."""
         try:
             reader = PdfReader(io.BytesIO(content))
             if reader.is_encrypted:
                 raise ValueError("Encrypted PDF files are not supported")
-            text_parts = []
+            if len(reader.pages) > MAX_PDF_PAGES:
+                raise ValueError(
+                    f"PDF exceeds maximum supported page count ({MAX_PDF_PAGES} pages)"
+                )
+            text_parts: list[str] = []
+            total_chars = 0
             for page in reader.pages:
-                page_text = page.extract_text() or ""
-                if page_text.strip():
-                    text_parts.append(page_text.strip())
+                page_text = (page.extract_text() or "").strip()
+                if not page_text:
+                    continue
+                remaining = MAX_EXTRACTED_TEXT_CHARS - total_chars
+                if remaining <= 0:
+                    logger.warning(
+                        "PDF text extraction truncated at %d characters",
+                        MAX_EXTRACTED_TEXT_CHARS,
+                    )
+                    break
+                if len(page_text) > remaining:
+                    page_text = page_text[:remaining]
+                    logger.warning(
+                        "PDF text extraction truncated at %d characters",
+                        MAX_EXTRACTED_TEXT_CHARS,
+                    )
+                text_parts.append(page_text)
+                total_chars += len(page_text)
             return "\n\n".join(text_parts)
         except ValueError:
             raise
@@ -128,19 +153,46 @@ class FileIngestionService:
             raise ValueError(f"Could not read PDF file: {type(e).__name__}") from e
 
     def _extract_docx(self, content: bytes) -> str:
-        """Extract paragraphs and table text from a DOCX file."""
+        """Extract paragraphs and table text from a DOCX file with zip-bomb protection."""
         try:
+            with zipfile.ZipFile(io.BytesIO(content)) as zf:
+                total_uncompressed = sum(info.file_size for info in zf.infolist())
+                if total_uncompressed > MAX_DOCX_UNCOMPRESSED_BYTES:
+                    raise ValueError(
+                        "DOCX archive exceeds maximum allowed uncompressed size (25 MB)"
+                    )
+
             doc = Document(io.BytesIO(content))
             parts: list[str] = []
+            total_chars = 0
             for p in doc.paragraphs:
-                if p.text.strip():
-                    parts.append(p.text.strip())
-            for table in doc.tables:
-                for row in table.rows:
-                    cells = [c.text.strip() for c in row.cells if c.text.strip()]
-                    if cells:
-                        parts.append(" | ".join(cells))
+                text = p.text.strip()
+                if not text:
+                    continue
+                remaining = MAX_EXTRACTED_TEXT_CHARS - total_chars
+                if remaining <= 0:
+                    break
+                chunk = text[:remaining]
+                parts.append(chunk)
+                total_chars += len(chunk)
+            if total_chars < MAX_EXTRACTED_TEXT_CHARS:
+                for table in doc.tables:
+                    for row in table.rows:
+                        cells = [c.text.strip() for c in row.cells if c.text.strip()]
+                        if not cells:
+                            continue
+                        row_text = " | ".join(cells)
+                        remaining = MAX_EXTRACTED_TEXT_CHARS - total_chars
+                        if remaining <= 0:
+                            break
+                        chunk = row_text[:remaining]
+                        parts.append(chunk)
+                        total_chars += len(chunk)
+                    if total_chars >= MAX_EXTRACTED_TEXT_CHARS:
+                        break
             return "\n\n".join(parts)
+        except ValueError:
+            raise
         except (zipfile.BadZipFile, Exception) as e:
             raise ValueError(f"Could not read DOCX file: {type(e).__name__}") from e
 
@@ -234,14 +286,14 @@ class FileIngestionService:
             file_content, filename, max_size_mb=self.settings.max_upload_size_mb
         )
 
-        # Extract and validate readable text before uploading to storage
-        text = self.extract_text(file_content, safe_filename)
+        # Extract and validate readable text off the event loop before uploading
+        text = await asyncio.to_thread(self.extract_text, file_content, safe_filename)
         if not text.strip():
             raise ValueError(
                 "No extractable text found in file (for example, scanned/image-only PDFs are not supported)"
             )
 
-        chunks = self.chunk_text(text)
+        chunks = await asyncio.to_thread(self.chunk_text, text)
         if not chunks:
             raise ValueError("File did not yield any text chunks")
 

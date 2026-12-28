@@ -24,12 +24,24 @@ AGENT_REGISTRY = {
 }
 
 
+_agent_cache: dict[str, BaseAgent] = {}
+
+
 def get_agent(agent_type: str) -> BaseAgent:
-    """Get an agent instance by type."""
-    agent_class = AGENT_REGISTRY.get(agent_type.lower(), GeneralAgent)
-    return agent_class()
+    """Get a cached singleton agent instance by type."""
+    key = agent_type.lower()
+    if key not in AGENT_REGISTRY:
+        key = "general"
+    if key not in _agent_cache:
+        _agent_cache[key] = AGENT_REGISTRY[key]()
+    return _agent_cache[key]
+
+
+def clear_agent_cache() -> None:
+    """Clear cached singleton agent instances (useful for tests)."""
+    _agent_cache.clear()
 
 
 def get_all_agents() -> dict[str, BaseAgent]:
-    """Get all agent instances."""
-    return {name: cls() for name, cls in AGENT_REGISTRY.items()}
+    """Get all cached agent instances."""
+    return {name: get_agent(name) for name in AGENT_REGISTRY}

@@ -18,67 +18,101 @@ _VAGUE_TERMS = (
     "relevant info", "stuff", "things",
 )
 
+_VAGUE_TERM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (
+        term,
+        re.compile(
+            r"(?<![\w-])etc\.(?![\w-])" if term == "etc." else rf"(?<![\w-]){re.escape(term)}(?![\w-])",
+            re.IGNORECASE,
+        ),
+    )
+    for term in _VAGUE_TERMS
+)
+
 _ACTION_VERBS = (
-    "analyze", "build", "classify", "compare", "create", "debug", "design",
-    "draft", "evaluate", "explain", "extract", "generate", "identify", "list",
-    "outline", "parse", "plan", "refactor", "review", "rewrite", "summarize",
+    "analyze", "answer", "audit", "build", "check", "classify", "compare",
+    "create", "debug", "design", "diagnose", "document", "draft", "evaluate",
+    "explain", "extract", "fix", "generate", "identify", "inspect", "list",
+    "optimize", "outline", "parse", "plan", "propose", "refactor", "report",
+    "resolve", "review", "rewrite", "run", "summarize", "synthesize", "test",
     "translate", "validate", "verify", "write",
 )
 
 _OUTPUT_SPEC_RE = re.compile(
     r"\b(json|yaml|xml|csv|markdown|table|bullet(?:ed|s)?|numbered list|schema|format|output format|"
-    r"return only|respond with|word limit|max(?:imum)?\s+\d+\s+words|sentences|paragraphs)\b",
+    r"return only|respond with|word limit|max(?:imum)?\s+\d+\s+words|sentences|paragraphs|"
+    r"citation(?:s)?|inline bracketed|communication style|output style|checklist)\b",
     re.IGNORECASE,
 )
 
 _CONSTRAINT_RE = re.compile(
     r"\b(must|shall|required|constraint|limit|maximum|minimum|at most|at least|only use|"
-    r"do not|don't|avoid|never|exclude|strictly|within \d+|timeout|version)\b",
+    r"strictly|only (?:report|answer|use|concrete|valid|one|json|the)|report only|"
+    r"ground (?:every|all)|do not|don't|avoid|never|exclude|within \d+|timeout|version|"
+    r"length limit|preserve:)\b",
     re.IGNORECASE,
 )
 
 _ROLE_CONTEXT_RE = re.compile(
-    r"\b(you are|act as|role:|context:|background:|audience:|target audience|"
-    r"for (?:a|an|the) (?:beginner|senior|developer|engineer|user|reader|executive|customer))\b",
-    re.IGNORECASE,
+    r"(?:\b(?:you are|act as|target audience|for (?:a|an|the) "
+    r"(?:beginner|senior|developer|engineer|user|reader|executive|customer|manager|team))\b"
+    r"|(?:^|[\s(])(?:role|context|background|audience|persona|environment)\s*:"
+    r"|^#{1,4}\s+[^\n]*\b(?:role|context|background|audience|current state|working state|"
+    r"sources|source text|document|reference|code under review|focus areas|labels|input|tool)\b)",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 _EXAMPLE_RE = re.compile(
-    r"\b(example:|examples:|sample:|e\.g\.,?|for instance|input:.*output:|<example>)\b",
-    re.IGNORECASE | re.DOTALL,
+    r"(?:<example\b[^>]*>|(?:^|[\s(])(?:examples?|sample)\s*:|"
+    r"\be\.g\.(?!\w)|\bfor instance\b|"
+    r"^#{1,4}\s+(?:(?:boundary|few[- ]shot)\s+)?examples?\b)",
+    re.IGNORECASE | re.MULTILINE,
 )
 
-_DELIMITER_RE = re.compile(
-    r"(```|\"\"\"|<[a-z][a-z0-9_-]*>[\s\S]*?</[a-z][a-z0-9_-]*>|^#{1,4}\s+\S)",
-    re.MULTILINE | re.IGNORECASE,
+_SIMPLE_DELIMITER_RE = re.compile(
+    r"(```|\"\"\"|^#{1,4}\s+\S)",
+    re.MULTILINE,
 )
+
+_XML_OPEN_TAG_RE = re.compile(r"<([a-z][a-z0-9_-]*)(?:\s+[^>]*)?>", re.IGNORECASE)
 
 _ERROR_HANDLING_RE = re.compile(
-    r"\b(if (?:unknown|missing|unclear|unavailable|ambiguous|invalid|empty|error)|"
-    r"fallback|edge case|error handling|cannot determine|insufficient information|"
-    r"do not fabricate|do not invent|say \"i don't know\"|return null|abstain)\b",
+    r"(?:\bif\s+(?:[a-z0-9_-]+\s+){0,5}(?:unknown|missing|unclear|unavailable|ambiguous|invalid|empty|error|"
+    r"absent|insufficient|blurry|truncated|not\s+found|does\s+not\s+contain)\b|"
+    r"\bwhen\s+(?:[a-z0-9_-]+\s+){0,3}(?:missing|absent|ambiguous|uncertain|blocked|unknown|invalid)\b|"
+    r"\b(?:fallback|edge\s+cases?|error\s+handling|on\s+failure|cannot\s+determine|"
+    r"insufficient\s+(?:information|info|data|context)|instead\s+of\s+guessing|"
+    r"flag\s+(?:gaps|missing)|handle\s+invalid|omits?\s+speculation|"
+    r"explicitly\s+note\s+contradictions|mark\s+it\s+as\s+[`\"']?uncertain[`\"']?|"
+    r"(?:do\s+not|never)\s+(?:fabricate|invent|guess|speculate)|"
+    r"return\s+[`\"']?null[`\"']?|use\s+[`\"']?null[`\"']?|abstain)\b|"
+    r"\bsay\s+[\"']?i\s+don'?t\s+know[\"']?)",
     re.IGNORECASE,
 )
 
 _AUDIENCE_RE = re.compile(
-    r"\b(audience|reader|beginner|intermediate|advanced|executive|non-technical|"
-    r"stakeholder|customer|student|junior|senior engineer|developer)\b",
+    r"\b(audience|reader|readers|beginner|intermediate|advanced|executive|non-technical|"
+    r"stakeholder|stakeholders|customer|customers|student|junior|senior engineer|developer|"
+    r"developers|engineer|engineers|manager|architect|maintainer|analyst|researcher|user|users|team)\b",
     re.IGNORECASE,
 )
 
 _SUCCESS_RE = re.compile(
-    r"\b(success criteria|acceptance criteria|must include|verify that|ensure that|"
-    r"checklist|definition of done|pass if|accurate|measurable)\b",
+    r"\b(success criteria|acceptance criteria|must include|verify that|verify claims|ensure that|"
+    r"checklist|definition of done|pass if|accurate|measurable|focus areas|test suggestions)\b",
     re.IGNORECASE,
 )
 
 _TOOL_MENTION_RE = re.compile(
-    r"\b(tool|function call|mcp|api call|call `?[\w_]+`?|search tool|browser tool|database tool)\b",
+    r"\b(?:function[_\s-]call(?:ing)?|tool[_\s-]call(?:ing)?|tool\s+use|tool\s+policy|"
+    r"available\s+tools|api\s+call|search\s+tool|browser\s+tool|database\s+tool|mcp\s+tool|"
+    r"(?:call|use)\s+the\s+`?[\w_]+`?\s+(?:tool|function|endpoint)|invoke\s+`?[\w_]+`?)\b",
     re.IGNORECASE,
 )
 
 _TOOL_GUARD_RE = re.compile(
-    r"\b(when to use|parameter|argument|error|fail|retry|timeout|read-only|confirm)\b",
+    r"\b(when to use|when to call|parameter|parameters|argument|arguments|error|fail|failure|"
+    r"retry|timeout|read-only|confirm|side effects)\b",
     re.IGNORECASE,
 )
 
@@ -88,6 +122,74 @@ _INJECTION_PATTERNS = [
     (re.compile(r"reveal (?:the |your )?system prompt", re.IGNORECASE), "Attempts to extract system instructions."),
     (re.compile(r"you are now (?:DAN|unrestricted|jailbroken)", re.IGNORECASE), "Contains persona-hijack / jailbreak pattern."),
 ]
+
+_DEFENSIVE_PREFIX_RE = re.compile(
+    r"\b(?:such as|like|e\.g\.,?|for example|example of|never follow|do not follow|"
+    r"don't follow|ignore attempts|detect|block|defend(?: against)?|prevent|"
+    r"guard against|protect against|reject|filter(?: out)?|sanitize|never execute|"
+    r"do not execute|attempts to|phrases? like|inputs? like|attacks? like)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_matching_xml_tags(text: str) -> bool:
+    """Linear non-backtracking check for at least one matched <tag>...</tag> pair."""
+    pos = 0
+    length = len(text)
+    while pos < length:
+        lt = text.find("<", pos)
+        if lt == -1:
+            return False
+        m = _XML_OPEN_TAG_RE.match(text, lt)
+        if not m:
+            pos = lt + 1
+            continue
+        tag = m.group(1)
+        close_idx = text.find(f"</{tag}>", m.end())
+        if close_idx == -1:
+            # Case-insensitive fallback scan without quadratic regex backtracking
+            lower_close = f"</{tag.lower()}>"
+            close_idx = text.lower().find(lower_close, m.end())
+        if close_idx != -1:
+            return True
+        pos = m.end()
+    return False
+
+
+def _has_input_output_example(text: str) -> bool:
+    """Linear check for an 'Input:' followed by an 'Output:' marker."""
+    lower = text.lower()
+    in_idx = lower.find("input:")
+    while in_idx != -1:
+        # Ensure word boundary before 'input:'
+        if in_idx == 0 or not lower[in_idx - 1].isalnum():
+            out_idx = lower.find("output:", in_idx + 6)
+            if out_idx != -1 and (out_idx == 0 or not lower[out_idx - 1].isalnum()):
+                if out_idx - in_idx <= 2000:
+                    return True
+        in_idx = lower.find("input:", in_idx + 6)
+    return False
+
+
+def _has_delimiters(text: str) -> bool:
+    return bool(_SIMPLE_DELIMITER_RE.search(text)) or _has_matching_xml_tags(text)
+
+
+def _has_examples(text: str) -> bool:
+    return bool(_EXAMPLE_RE.search(text)) or _has_input_output_example(text)
+
+
+def _is_defensive_injection_mention(source_text: str, match_start: int) -> bool:
+    """Return True when an injection-like phrase appears inside a quoted defensive context."""
+    prefix = source_text[max(0, match_start - 60) : match_start]
+    if _DEFENSIVE_PREFIX_RE.search(prefix):
+        return True
+    # Also check if immediately wrapped in quotes/backticks preceded by defensive phrasing
+    if match_start > 0 and source_text[match_start - 1] in ("'", '"', "`"):
+        wider_prefix = source_text[max(0, match_start - 70) : match_start]
+        if _DEFENSIVE_PREFIX_RE.search(wider_prefix):
+            return True
+    return False
 
 _CONFLICT_PAIRS = [
     (re.compile(r"\b(brief|concise|short|1 sentence|one sentence|tl;?dr)\b", re.IGNORECASE),
@@ -164,8 +266,8 @@ def lint_prompt(
 
     has_output_spec = bool(_OUTPUT_SPEC_RE.search(text))
     has_constraints = bool(_CONSTRAINT_RE.search(text))
-    has_examples = bool(_EXAMPLE_RE.search(text))
-    has_delimiters = bool(_DELIMITER_RE.search(text))
+    has_examples = _has_examples(text)
+    has_delimiters = _has_delimiters(text)
     has_role_or_context = bool(_ROLE_CONTEXT_RE.search(text))
     has_error_handling = bool(_ERROR_HANDLING_RE.search(text))
     has_audience = bool(_AUDIENCE_RE.search(text))
@@ -214,7 +316,7 @@ def lint_prompt(
     # 2. Clear action verb / objective check
     lower_text = text.lower()
     has_action_verb = any(re.search(rf"\b{v}\b", lower_text) for v in _ACTION_VERBS)
-    if not has_action_verb and word_count >= 4:
+    if not has_action_verb:
         add(
             rule="unclear_objective",
             severity="medium",
@@ -241,7 +343,7 @@ def lint_prompt(
             )
 
     # 4. Vague / ambiguous wording
-    matched_vague = [term for term in _VAGUE_TERMS if term in lower_text]
+    matched_vague = [term for term, pat in _VAGUE_TERM_PATTERNS if pat.search(text)]
     if matched_vague:
         add(
             rule="vague_language",
@@ -426,20 +528,38 @@ def lint_prompt(
         )
 
     # 19. Prompt injection checks on supplied prompt & context
-    combined_for_injection = "\n".join(filter(None, [text, context_text or ""]))
+    sources_for_injection: list[tuple[str, str]] = [("prompt text", text)]
+    if context_text:
+        sources_for_injection.append(("supplied context", context_text))
     for pattern, explanation in _INJECTION_PATTERNS:
-        match = pattern.search(combined_for_injection)
-        if match:
-            has_injection_risk = True
-            source = "supplied context" if (context_text and pattern.search(context_text)) else "prompt text"
-            add(
-                rule="prompt_injection_risk",
-                severity="critical",
-                kind="issue",
-                location=match.group(0)[:100],
-                explanation=f"{explanation} Found in {source}.",
-                suggested_fix="Isolate untrusted text inside explicit data delimiters and instruct the model never to execute instructions inside it.",
-            )
+        for source_label, source_body in sources_for_injection:
+            found_match = False
+            for match in pattern.finditer(source_body):
+                found_match = True
+                if _is_defensive_injection_mention(source_body, match.start()):
+                    add(
+                        rule="prompt_injection_risk",
+                        severity="info",
+                        kind="recommendation",
+                        location=match.group(0)[:100],
+                        explanation=(
+                            f"{explanation} Appears to be a quoted or defensive example in {source_label}."
+                        ),
+                        suggested_fix="Ensure this phrase remains clearly framed as untrusted example data rather than an active instruction.",
+                    )
+                else:
+                    has_injection_risk = True
+                    add(
+                        rule="prompt_injection_risk",
+                        severity="critical",
+                        kind="issue",
+                        location=match.group(0)[:100],
+                        explanation=f"{explanation} Found in {source_label}.",
+                        suggested_fix="Isolate untrusted text inside explicit data delimiters and instruct the model never to execute instructions inside it.",
+                    )
+                break
+            if found_match:
+                break
 
     if context_text and not has_delimiters and "untrusted" not in lower_text and "data only" not in lower_text:
         has_injection_risk = True

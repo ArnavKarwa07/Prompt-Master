@@ -27,7 +27,7 @@ This release transforms Prompt Master from a single-provider prompt optimizer in
 ### 3. Free & OpenAI-Compatible LLM Presets
 - Recommended free default: **Google AI Studio (`GEMINI_API_KEY`, `gemini-3.5-flash-lite`)** — use an `AIza...` API key, **not** a Google Cloud Project ID. **Privacy caveat:** AI Studio's free tier may use submitted prompts to improve Google models; avoid sending confidential, regulated, or PII data.
 - Additional presets: **OpenRouter** (`deepseek/deepseek-r1:free`), **Groq** (`openai/gpt-oss-120b` / `openai/gpt-oss-20b` — Groq retired Llama 3.1/3.3 free/dev tiers in Aug 2026), **Cerebras**, **Mistral**, **NVIDIA NIM**, and zero-key local **Ollama**.
-- Legacy `/api/v1/prompts/optimize` now supports OpenAI-compatible providers via `ChatOpenAI` (and `ChatGroq` when `provider == "groq"`).
+- Legacy `/api/v1/prompts/optimize` uses `promptmaster.providers` (OpenAI-compatible `httpx` adapter) inside the standalone LangGraph `StateGraph` (retired `langchain-openai` / `langchain-groq`).
 - `OPENAI_API_KEY` is **not** implicitly promoted to a chat LLM, preventing accidental chat billing when configured only for embeddings.
 
 ### 4. Security & Reliability Fixes (Adversarial Reviews Rounds 1–2)
@@ -52,8 +52,7 @@ This release transforms Prompt Master from a single-provider prompt optimizer in
 
 ### Local Automated Tests (Verified)
 - Command: `backend\venv\Scripts\pytest.exe -v backend\tests`
-- Result: **90 passed, 3 warnings**
-- Warnings are pre-existing (`pytest_asyncio`, `starlette.formparsers`, `starlette.testclient`, `TestCase` collection).
+- Result: **173 passed, 0 failed** (including core engine, free providers, MCP, CLI, Agent Skill, backend API/RAG/security, and cross-language linter parity tests)
 
 ### Not Verified in This Environment
 - **Live LLM API execution:** No Gemini API key is configured locally; live Gemini responses were not tested.

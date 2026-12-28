@@ -4,6 +4,7 @@ Defines the multi-agent prompt optimization StateGraph with supervisor routing,
 RAG context retrieval, and conditional agent dispatch powered directly by
 ``promptmaster.providers``.
 """
+import asyncio
 from typing import Optional, TypedDict
 
 from langgraph.graph import END, StateGraph
@@ -33,6 +34,8 @@ class GraphState(TypedDict):
     rag_context: Optional[str]
     project_context: Optional[str]
     retrieval_mode: Optional[str]
+    kb_retrieval_mode: Optional[str]
+    project_retrieval_mode: Optional[str]
     context_files_used: Optional[list[str]]
 
     # Output
@@ -42,6 +45,7 @@ class GraphState(TypedDict):
     feedback: Optional[str]
     optimized_prompt: Optional[str]
     error: Optional[str]
+    error_code: Optional[str]
     error_status_code: Optional[int]
     error_retry_after: Optional[float]
 
@@ -55,51 +59,76 @@ async def supervisor_node(state: GraphState) -> GraphState:
             "selected_agent": force_agent,
             "routing_confidence": 1.0,
             "routing_reasoning": "Agent manually selected by user",
+            "error_code": None,
         }
 
     supervisor = get_supervisor()
     result = await supervisor.classify(state["prompt"], state["goal"])
+    error_code = result.get("error_code")
 
-    return {
-        **state,
+    updates: dict = {
         "selected_agent": result["agent"],
         "routing_confidence": result["confidence"],
         "routing_reasoning": result["reasoning"],
+        "error_code": error_code,
     }
+    if error_code:
+        updates.update(
+            {
+                "score": 0,
+                "feedback": result["reasoning"],
+                "optimized_prompt": state["prompt"],
+                "error": result["reasoning"],
+                "error_status_code": result.get("status_code") or 502,
+                "error_retry_after": result.get("retry_after_seconds"),
+            }
+        )
+    return {**state, **updates}
 
 
 async def rag_node(state: GraphState) -> GraphState:
-    """Fetch prompt engineering KB context and optional project file context."""
+    """Fetch prompt engineering KB context and optional project file context concurrently."""
     if not state.get("use_rag", True):
         return {
             **state,
             "rag_context": "",
             "project_context": "",
             "retrieval_mode": "disabled",
+            "kb_retrieval_mode": "disabled",
+            "project_retrieval_mode": "disabled",
             "context_files_used": [],
         }
 
     rag = get_rag_node()
     agent_type = state.get("selected_agent") or "general"
+    has_user = state.get("user_id") is not None
+    has_project = bool(state.get("user_id") and state.get("project_id"))
 
-    kb_context, kb_mode = await rag.get_relevant_context_with_mode(
+    # Skip KB embedding API call if knowledge_vectors is empty (cached check).
+    use_kb_db = False
+    if has_user and rag.embedding_service.is_available and rag.supabase is not None:
+        use_kb_db = await rag.supabase.has_knowledge_vectors()
+
+    kb_coro = rag.get_relevant_context_with_mode(
         prompt=state["prompt"],
         goal=state["goal"],
         agent_type=agent_type,
-        use_database=state.get("user_id") is not None,
+        use_database=use_kb_db,
     )
 
-    project_context = ""
-    project_mode = "none"
-    files_used: list[str] = []
-
-    if state.get("user_id") and state.get("project_id"):
-        project_context, project_mode, files_used = await rag.get_project_context(
+    if has_project:
+        proj_coro = rag.get_project_context(
             user_id=state["user_id"],  # type: ignore[arg-type]
             project_id=state["project_id"],  # type: ignore[arg-type]
             prompt=state["prompt"],
             goal=state["goal"],
         )
+        (kb_context, kb_mode), (project_context, project_mode, files_used) = await asyncio.gather(
+            kb_coro, proj_coro
+        )
+    else:
+        kb_context, kb_mode = await kb_coro
+        project_context, project_mode, files_used = "", "none", []
 
     effective_mode = project_mode if project_mode != "none" else kb_mode
 
@@ -108,6 +137,8 @@ async def rag_node(state: GraphState) -> GraphState:
         "rag_context": kb_context,
         "project_context": project_context,
         "retrieval_mode": effective_mode,
+        "kb_retrieval_mode": kb_mode,
+        "project_retrieval_mode": project_mode,
         "context_files_used": files_used,
     }
 
@@ -169,6 +200,13 @@ _AGENT_NODES = {
 }
 
 
+def route_after_supervisor(state: GraphState) -> str:
+    """Short-circuit straight to END when supervisor reports an error."""
+    if state.get("error_code"):
+        return END
+    return "rag"
+
+
 def route_to_agent(state: GraphState) -> str:
     """Route to the selected specialized agent node (defaults safely to general)."""
     agent = (state.get("selected_agent") or "general").lower()
@@ -180,7 +218,7 @@ def route_to_agent(state: GraphState) -> str:
 def build_graph() -> StateGraph:
     """Build the multi-agent prompt optimization LangGraph StateGraph.
 
-    Flow: supervisor -> rag -> conditional_edge(coding|creative|analyst|general) -> END
+    Flow: supervisor -> (END on error | rag -> conditional_edge(coding|creative|analyst|general) -> END)
     """
     workflow = StateGraph(GraphState)
 
@@ -190,7 +228,11 @@ def build_graph() -> StateGraph:
         workflow.add_node(node_name, node_fn)
 
     workflow.set_entry_point("supervisor")
-    workflow.add_edge("supervisor", "rag")
+    workflow.add_conditional_edges(
+        "supervisor",
+        route_after_supervisor,
+        {"rag": "rag", END: END},
+    )
     workflow.add_conditional_edges(
         "rag",
         route_to_agent,
@@ -235,6 +277,8 @@ async def run_prompt_optimization(
         "rag_context": None,
         "project_context": None,
         "retrieval_mode": None,
+        "kb_retrieval_mode": None,
+        "project_retrieval_mode": None,
         "context_files_used": None,
         "score": None,
         "rubric_breakdown": None,
@@ -242,6 +286,7 @@ async def run_prompt_optimization(
         "feedback": None,
         "optimized_prompt": None,
         "error": None,
+        "error_code": None,
         "error_status_code": None,
         "error_retry_after": None,
     }
@@ -263,8 +308,11 @@ async def run_prompt_optimization(
         "feedback": result["feedback"],
         "optimized_prompt": result["optimized_prompt"],
         "retrieval_mode": result.get("retrieval_mode"),
+        "kb_retrieval_mode": result.get("kb_retrieval_mode"),
+        "project_retrieval_mode": result.get("project_retrieval_mode"),
         "context_files_used": result.get("context_files_used") or [],
         "error": result.get("error"),
+        "error_code": result.get("error_code"),
         "error_status_code": result.get("error_status_code"),
         "error_retry_after": result.get("error_retry_after"),
     }

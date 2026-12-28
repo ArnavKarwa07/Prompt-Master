@@ -41,6 +41,8 @@ async def evaluate_prompt(
     model_summary: Optional[str] = None
     used_provider: Optional[str] = None
     used_model: Optional[str] = None
+    failover_from: Optional[str] = None
+    latency_ms: Optional[float] = None
     warning: Optional[str] = None
 
     if use_model:
@@ -63,6 +65,10 @@ async def evaluate_prompt(
                     provider=active_provider,
                     objective=objective,
                 )
+                last_meta = getattr(score_with_model, "last_metadata", None)
+                if isinstance(last_meta, dict):
+                    failover_from = last_meta.get("failover_from")
+                    latency_ms = last_meta.get("latency_ms")
                 assumptions.append(
                     "Model-assisted scores are probabilistic LLM judgments and should be validated with real test cases."
                 )
@@ -80,6 +86,8 @@ async def evaluate_prompt(
         lint_report=lint,
         provider=used_provider,
         model=used_model,
+        failover_from=failover_from,
+        latency_ms=latency_ms,
         assumptions=assumptions,
         warning=warning,
     )

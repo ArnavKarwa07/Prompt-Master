@@ -121,7 +121,7 @@ export function ScoreIndicator({
           </span>
           <span
             className={cn(
-              "font-semibold tabular-nums text-black/75 mt-0.5",
+              "font-semibold tabular-nums text-black mt-0.5",
               sizes[size].sub
             )}
           >

@@ -470,77 +470,134 @@ export default function TemplatesPage() {
                           </button>
                         </div>
 
-                        <div className="space-y-4">
-                          {selected.variables.map((v) => (
-                            <div key={v.name} className="space-y-1.5">
-                              <label
-                                htmlFor={`tv-${v.name}`}
-                                className="block text-sm font-semibold text-[#000000]"
-                              >
-                                <span className="font-mono">{v.name}</span>{" "}
-                                {v.required ? (
-                                  <span aria-hidden="true">*</span>
-                                ) : (
-                                  <span className="font-normal text-[#333333]">
-                                    (optional)
-                                  </span>
-                                )}
-                              </label>
-                              <input
-                                id={`tv-${v.name}`}
-                                type="text"
-                                value={values[v.name] || ""}
-                                onChange={(e) => {
-                                  setValues((prev) => ({
-                                    ...prev,
-                                    [v.name]: e.target.value,
-                                  }));
-                                  if (validationError) setValidationError(null);
-                                }}
-                                placeholder={v.description}
-                                aria-invalid={Boolean(
-                                  validationError && v.required && !values[v.name]?.trim()
-                                )}
-                                aria-describedby={
-                                  validationError ? "tmpl-val-error" : undefined
-                                }
-                                className="slush-field w-full min-h-[44px] px-4 rounded-[20px] border border-black bg-[#ffffff] text-base text-[#000000] placeholder:text-[#555555]"
-                              />
-                              <p className="text-xs text-[#333333]">
-                                {v.description}
-                              </p>
-                            </div>
-                          ))}
-                        </div>
-
-                        {validationError && (
-                          <p
-                            id="tmpl-val-error"
-                            role="alert"
-                            className="text-sm font-medium text-[#000000] bg-[#fb4903] border border-black rounded-[16px] px-4 py-3 flex items-start gap-2.5"
-                          >
-                            <AlertCircle
-                              className="h-4 w-4 shrink-0 mt-0.5"
-                              aria-hidden="true"
-                            />
-                            <span>{validationError}</span>
-                          </p>
-                        )}
-
-                        <button
-                          type="button"
-                          disabled={rendering}
-                          onClick={handleRender}
-                          className="slush-cta min-h-[44px] px-6 rounded-full bg-[#000000] text-[#ffffff] border border-black text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-55 cursor-pointer"
+                        <form
+                          noValidate
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void handleRender();
+                          }}
+                          className="space-y-6"
                         >
-                          {rendering && (
-                            <Loader2
-                              className="h-4 w-4 animate-spin"
-                              aria-hidden="true"
-                            />
+                          <div className="space-y-4">
+                            {selected.variables.map((v) => {
+                              const varType = v.type.toLowerCase();
+                              const currentVal = values[v.name] || "";
+                              const isMultiline =
+                                varType === "array" ||
+                                varType === "list" ||
+                                varType === "object" ||
+                                varType === "dict" ||
+                                varType === "json" ||
+                                currentVal.includes("\n") ||
+                                currentVal.length > 80 ||
+                                /(text|body|content|context|prompt|code|diff|schema|document|transcript|notes|instructions)/i.test(
+                                  v.name
+                                );
+
+                              return (
+                                <div key={v.name} className="space-y-1.5">
+                                  <label
+                                    htmlFor={`tv-${v.name}`}
+                                    className="block text-sm font-semibold text-[#000000]"
+                                  >
+                                    <span className="font-mono">{v.name}</span>{" "}
+                                    {v.required ? (
+                                      <span aria-hidden="true">*</span>
+                                    ) : (
+                                      <span className="font-normal text-[#333333]">
+                                        (optional)
+                                      </span>
+                                    )}
+                                  </label>
+                                  {isMultiline ? (
+                                    <textarea
+                                      id={`tv-${v.name}`}
+                                      value={currentVal}
+                                      rows={3}
+                                      onChange={(e) => {
+                                        setValues((prev) => ({
+                                          ...prev,
+                                          [v.name]: e.target.value,
+                                        }));
+                                        if (validationError)
+                                          setValidationError(null);
+                                      }}
+                                      placeholder={v.description}
+                                      aria-invalid={Boolean(
+                                        validationError &&
+                                          v.required &&
+                                          !currentVal.trim()
+                                      )}
+                                      aria-describedby={
+                                        validationError
+                                          ? "tmpl-val-error"
+                                          : undefined
+                                      }
+                                      className="slush-field w-full min-h-[88px] p-4 rounded-[20px] border border-black bg-[#ffffff] text-base font-mono text-[#000000] placeholder:text-[#555555] resize-y"
+                                    />
+                                  ) : (
+                                    <input
+                                      id={`tv-${v.name}`}
+                                      type="text"
+                                      value={currentVal}
+                                      onChange={(e) => {
+                                        setValues((prev) => ({
+                                          ...prev,
+                                          [v.name]: e.target.value,
+                                        }));
+                                        if (validationError)
+                                          setValidationError(null);
+                                      }}
+                                      placeholder={v.description}
+                                      aria-invalid={Boolean(
+                                        validationError &&
+                                          v.required &&
+                                          !currentVal.trim()
+                                      )}
+                                      aria-describedby={
+                                        validationError
+                                          ? "tmpl-val-error"
+                                          : undefined
+                                      }
+                                      className="slush-field w-full min-h-[44px] px-4 rounded-[20px] border border-black bg-[#ffffff] text-base text-[#000000] placeholder:text-[#555555]"
+                                    />
+                                  )}
+                                  <p className="text-xs text-[#333333]">
+                                    {v.description}
+                                  </p>
+                                </div>
+                              );
+                            })}
+                          </div>
+
+                          {validationError && (
+                            <p
+                              id="tmpl-val-error"
+                              role="alert"
+                              className="text-sm font-medium text-[#000000] bg-[#fb4903] border border-black rounded-[16px] px-4 py-3 flex items-start gap-2.5"
+                            >
+                              <AlertCircle
+                                className="h-4 w-4 shrink-0 mt-0.5"
+                                aria-hidden="true"
+                              />
+                              <span>{validationError}</span>
+                            </p>
                           )}
-                          Validate &amp; render template
-                        </button>
+
+                          <button
+                            type="submit"
+                            disabled={rendering}
+                            className="slush-cta min-h-[44px] px-6 rounded-full bg-[#000000] text-[#ffffff] border border-black text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-55 cursor-pointer"
+                          >
+                            {rendering && (
+                              <Loader2
+                                className="h-4 w-4 animate-spin"
+                                aria-hidden="true"
+                              />
+                            )}
+                            Validate &amp; render template
+                          </button>
+                        </form>
                       </div>
                     )}
 

@@ -48,6 +48,7 @@ class PromptEngineeringKnowledgeBase:
 
     def __init__(self, kb_path: Optional[Path] = None):
         self.chunks: List[KnowledgeChunk] = []
+        self.section_chunks: List[KnowledgeChunk] = []
         self._index: Optional[TfidfIndex[KnowledgeChunk]] = None
         self._load_knowledge_base(kb_path)
 
@@ -56,6 +57,7 @@ class PromptEngineeringKnowledgeBase:
             try:
                 content = kb_path.read_text(encoding="utf-8")
                 self._parse_markdown(content)
+                self.section_chunks = list(self.chunks)
             except Exception as e:
                 logger.warning("Error loading knowledge base (%s); using defaults", type(e).__name__)
         else:
@@ -65,39 +67,83 @@ class PromptEngineeringKnowledgeBase:
 
                 docs = list_knowledge_docs()
                 if docs:
+                    # Keep doc-level chunks in self.chunks for backward compatibility
                     self.chunks = [
                         KnowledgeChunk(d.category.upper(), d.title, d.content)
                         for d in docs
                         if d.content.strip()
                     ]
+                    # Parse each doc into focused section-level chunks so retrieval fits budget
+                    parsed_sections: List[KnowledgeChunk] = []
+                    for d in docs:
+                        if not d.content.strip():
+                            continue
+                        doc_sections = self._parse_markdown_to_chunks(
+                            d.content,
+                            default_section=d.category.upper(),
+                            default_topic=d.title,
+                            skip_sections=("sources",),
+                        )
+                        if doc_sections:
+                            parsed_sections.extend(doc_sections)
+                        else:
+                            parsed_sections.append(KnowledgeChunk(d.category.upper(), d.title, d.content))
+                    self.section_chunks = parsed_sections
             except Exception as e:
                 logger.warning("promptmaster.knowledge unavailable (%s); using defaults", type(e).__name__)
 
         if not self.chunks:
             self._load_default_knowledge()
+            self.section_chunks = list(self.chunks)
 
-        self._index = TfidfIndex(self.chunks, text_fn=lambda c: c.search_text)
+        index_source = self.section_chunks or self.chunks
+        self._index = TfidfIndex(index_source, text_fn=lambda c: c.search_text)
 
-    def _parse_markdown(self, content: str) -> None:
-        """Parse markdown sections and subsections without dropping headerless sections."""
-        current_section = "GENERAL"
-        current_topic = ""
+    def _parse_markdown_to_chunks(
+        self,
+        content: str,
+        default_section: str = "GENERAL",
+        default_topic: str = "",
+        skip_sections: tuple[str, ...] = (),
+    ) -> List[KnowledgeChunk]:
+        """Parse markdown content into section/subsection chunks."""
+        chunks: List[KnowledgeChunk] = []
+        current_section = default_section
+        current_topic = default_topic
         current_lines: List[str] = []
+        skip_set = {s.lower() for s in skip_sections}
 
         def flush():
             nonlocal current_lines
+            if current_topic.strip().lower() in skip_set or current_section.strip().lower() in skip_set:
+                current_lines = []
+                return
             body = "\n".join(line for line in current_lines if line.strip() != "---").strip()
+            # Drop pure metadata headers (*Category: ...*) when empty after stripping
             if body:
                 topic = current_topic or current_section.replace("_", " ").title()
-                self.chunks.append(KnowledgeChunk(current_section, topic, body))
+                chunks.append(KnowledgeChunk(current_section, topic, body))
             current_lines = []
 
         for line in content.splitlines():
+            # Skip top-level H1 title line (already captured in default_topic)
+            if re.match(r"^#\s+", line):
+                continue
+
             section_match = re.match(r"^##\s+SECTION:\s*(.+)$", line)
             if section_match:
                 flush()
                 current_section = section_match.group(1).strip()
                 current_topic = ""
+                continue
+
+            heading_match = re.match(r"^##\s+(.+)$", line)
+            if heading_match:
+                flush()
+                heading = heading_match.group(1).strip()
+                current_topic = f"{default_topic} — {heading}" if default_topic else heading
+                if heading.strip().lower() in skip_set:
+                    current_topic = heading
                 continue
 
             topic_match = re.match(r"^###\s+(?:[^:]+:\s*)?(.+)$", line)
@@ -107,9 +153,16 @@ class PromptEngineeringKnowledgeBase:
                 continue
 
             if line.strip():
+                if default_topic and re.match(r"^\*Category:.*\*$", line.strip()):
+                    continue
                 current_lines.append(line)
 
         flush()
+        return chunks
+
+    def _parse_markdown(self, content: str) -> None:
+        """Parse markdown sections and subsections without dropping headerless sections."""
+        self.chunks.extend(self._parse_markdown_to_chunks(content))
 
     def _load_default_knowledge(self) -> None:
         """Built-in fallback prompt engineering reference chunks."""
@@ -220,28 +273,30 @@ class RAGNode:
         query = f"{agent_type} {goal} {prompt}".strip()
         budget = self.settings.max_kb_context_tokens
 
-        # Try vector search against knowledge_vectors when configured and requested
+        # Try vector search against knowledge_vectors when configured, requested, and non-empty
         if use_database and self.embedding_service.is_available and self.supabase is not None:
-            try:
-                query_embedding = await self.embedding_service.embed_query(query)
-                matches = await self.supabase.search_vectors(
-                    query_embedding=query_embedding,
-                    match_threshold=self.settings.rag_match_threshold,
-                    match_count=self.settings.rag_match_count,
-                )
-                if matches:
-                    sections = []
-                    for m in matches:
-                        meta = m.get("metadata") or {}
-                        topic = meta.get("topic") or meta.get("section") or "Best Practice"
-                        body = meta.get("content") or m.get("chunk_summary") or ""
-                        if body:
-                            sections.append(f"## {topic}\n{body}")
-                    assembled = assemble_within_budget(sections, max_tokens=budget)
-                    if assembled:
-                        return assembled, "vector"
-            except (EmbeddingError, Exception) as e:
-                logger.warning("KB vector retrieval failed (%s); using TF-IDF fallback", type(e).__name__)
+            has_vectors = await self.supabase.has_knowledge_vectors()
+            if has_vectors:
+                try:
+                    query_embedding = await self.embedding_service.embed_query(query)
+                    matches = await self.supabase.search_vectors(
+                        query_embedding=query_embedding,
+                        match_threshold=self.settings.rag_match_threshold,
+                        match_count=self.settings.rag_match_count,
+                    )
+                    if matches:
+                        sections = []
+                        for m in matches:
+                            meta = m.get("metadata") or {}
+                            topic = meta.get("topic") or meta.get("section") or "Best Practice"
+                            body = meta.get("content") or m.get("chunk_summary") or ""
+                            if body:
+                                sections.append(f"## {topic}\n{body}")
+                        assembled = assemble_within_budget(sections, max_tokens=budget)
+                        if assembled:
+                            return assembled, "vector"
+                except (EmbeddingError, Exception) as e:
+                    logger.warning("KB vector retrieval failed (%s); using TF-IDF fallback", type(e).__name__)
 
         # TF-IDF cosine similarity fallback over local markdown KB
         relevant_chunks = self.knowledge_base.search(prompt, goal, top_k=5)

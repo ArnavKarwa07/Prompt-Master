@@ -47,7 +47,9 @@ CREATE TABLE IF NOT EXISTS user_context_vectors (
 CREATE INDEX IF NOT EXISTS idx_user_context_vectors_user_id ON user_context_vectors(user_id);
 CREATE INDEX IF NOT EXISTS idx_user_context_vectors_project_id ON user_context_vectors(project_id);
 
--- Vector search index (IVFFlat)
+-- Vector search index (IVFFlat).
+-- Note: For small/Nano-tier tables (<10k rows), HNSW generally provides better recall
+-- without list training requirements (see migration-v3.sql for upgrade SQL).
 CREATE INDEX IF NOT EXISTS idx_user_context_vectors_embedding 
 ON user_context_vectors 
 USING ivfflat (embedding vector_cosine_ops)
@@ -71,7 +73,7 @@ CREATE OR REPLACE FUNCTION match_user_context_vectors(
     query_embedding vector(1536),
     p_user_id UUID,
     p_project_id UUID DEFAULT NULL,
-    match_threshold FLOAT DEFAULT 0.7,
+    match_threshold FLOAT DEFAULT 0.3,
     match_count INT DEFAULT 5
 )
 RETURNS TABLE (
@@ -82,6 +84,7 @@ RETURNS TABLE (
     similarity FLOAT
 )
 LANGUAGE plpgsql
+SET search_path = public, pg_temp
 AS $$
 BEGIN
     RETURN QUERY

@@ -278,7 +278,7 @@ export default function IntegrationsPage() {
         </section>
 
         {/* Band 2: Paper White — Free LLM API Presets */}
-        <section id="providers" className="bg-[#ffffff] border-b border-black">
+        <section id="providers" className="scroll-mt-36 lg:scroll-mt-24 bg-[#ffffff] border-b border-black">
           <div className="page-container py-12 sm:py-16 space-y-6">
             <div className="space-y-2 max-w-3xl">
               <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#000000]">
@@ -375,7 +375,7 @@ export default function IntegrationsPage() {
         <section className="bg-[#cccccc] border-b border-black">
           <div className="page-container py-12 sm:py-16 space-y-12">
             {/* MCP Client Configs */}
-            <div id="mcp" className="space-y-6">
+            <div id="mcp" className="scroll-mt-36 lg:scroll-mt-24 space-y-6">
               <div className="space-y-2 max-w-3xl">
                 <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#000000]">
                   MCP client configs
@@ -439,7 +439,7 @@ export default function IntegrationsPage() {
             {/* Agent Skill */}
             <div
               id="skill"
-              className="slush-card bg-[#ffffff] border border-black rounded-[28px] p-5 sm:p-7 space-y-4"
+              className="scroll-mt-36 lg:scroll-mt-24 slush-card bg-[#ffffff] border border-black rounded-[28px] p-5 sm:p-7 space-y-4"
             >
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2">
@@ -481,7 +481,7 @@ export default function IntegrationsPage() {
             {/* CLI Quickstart */}
             <div
               id="cli"
-              className="slush-card bg-[#ffffff] border border-black rounded-[28px] p-5 sm:p-7 space-y-4"
+              className="scroll-mt-36 lg:scroll-mt-24 slush-card bg-[#ffffff] border border-black rounded-[28px] p-5 sm:p-7 space-y-4"
             >
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <h2 className="text-2xl font-bold tracking-tight text-[#000000]">
@@ -508,7 +508,7 @@ export default function IntegrationsPage() {
         </section>
 
         {/* Band 4: Paper White — Sourced Knowledge Base */}
-        <section id="knowledge" className="bg-[#ffffff]">
+        <section id="knowledge" className="scroll-mt-36 lg:scroll-mt-24 bg-[#ffffff]">
           <div className="page-container py-12 sm:py-16 space-y-6">
             <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-5">
               <div className="space-y-2 max-w-2xl">
@@ -521,7 +521,13 @@ export default function IntegrationsPage() {
                 </p>
               </div>
 
-              <div className="flex flex-col sm:flex-row sm:items-end gap-3">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleSearch();
+                }}
+                className="flex flex-col sm:flex-row sm:items-end gap-3"
+              >
                 <div className="space-y-1">
                   <label
                     htmlFor="kb-search"
@@ -534,21 +540,19 @@ export default function IntegrationsPage() {
                     type="text"
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
-                    onKeyDown={(e) => e.key === "Enter" && handleSearch()}
                     placeholder="e.g. delimiters, JSON, RAG..."
                     className="slush-field min-h-[44px] w-full sm:w-64 px-4 rounded-full border border-black bg-[#ffffff] text-base text-[#000000] placeholder:text-[#555555]"
                   />
                 </div>
                 <button
-                  type="button"
+                  type="submit"
                   disabled={searching}
-                  onClick={handleSearch}
                   className="slush-cta min-h-[44px] px-6 rounded-full bg-[#000000] text-[#ffffff] border border-black text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-55 cursor-pointer shrink-0"
                 >
                   <Search className="h-4 w-4" aria-hidden="true" />
                   Search
                 </button>
-              </div>
+              </form>
             </div>
 
             {loadingKnowledge || searching ? (

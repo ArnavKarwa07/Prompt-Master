@@ -5,6 +5,7 @@ Uses a configured LLM provider to evaluate a prompt against a RubricDefinition
 with quoted evidence and explanations. Clearly tagged as
 `judgment_type="model_judgment"` and never presented as objective ground truth.
 """
+import json
 from typing import Any, Optional
 
 from promptmaster.core.text_utils import extract_json_object, sanitize_untrusted_text
@@ -26,11 +27,12 @@ async def score_with_model(
     safe_objective = sanitize_untrusted_text(objective or "Not explicitly specified.")
 
     rubric_lines = "\n".join(
-        f"- {c.name} (0 to {c.weight} points): {c.description}" for c in rubric.criteria
+        f"- {sanitize_untrusted_text(c.name)} (0 to {c.weight} points): {sanitize_untrusted_text(c.description)}"
+        for c in rubric.criteria
     )
     criteria_schema = ",\n".join(
-        f'    "{c.name}": {{"score": <0_to_{c.weight}>, "evidence": "<short quote or absence note>", "explanation": "<why this score>"}}'
-        for c in rubric.criteria
+        f'    {json_name}: {{"score": <0_to_{c.weight}>, "evidence": "<short quote or absence note>", "explanation": "<why this score>"}}'
+        for c, json_name in ((c, json.dumps(sanitize_untrusted_text(c.name))) for c in rubric.criteria)
     )
 
     system_msg = (
@@ -101,6 +103,13 @@ Respond with ONLY valid JSON in this exact shape:
 
     total_weight = sum(c.max_score for c in scores) or 100
     normalized = int(round((sum(c.score for c in scores) / total_weight) * 100))
-    summary = str(parsed.get("summary") or "Model-assisted evaluation completed.").strip()
+    summary = str(parsed.get("summary") or "Model-assisted evaluation completed.").strip()[:2000]
+
+    # Preserve metadata cleanly for engine.py without changing the 5-tuple return signature.
+    meta = getattr(llm_resp, "metadata", None) or {}
+    score_with_model.last_metadata = {  # type: ignore[attr-defined]
+        "failover_from": meta.get("fallback_from") if isinstance(meta, dict) else None,
+        "latency_ms": llm_resp.latency_ms,
+    }
 
     return max(0, min(100, normalized)), scores, summary, llm_resp.provider, llm_resp.model

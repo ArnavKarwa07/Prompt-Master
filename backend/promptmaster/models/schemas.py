@@ -1,7 +1,7 @@
 """Shared typed Pydantic v2 schemas for the Prompt Master core engine."""
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 Severity = Literal["critical", "high", "medium", "low", "info"]
 FindingKind = Literal["issue", "recommendation"]
@@ -129,6 +129,18 @@ class RubricDefinition(BaseModel):
     domain: str = "general"
     criteria: list[RubricCriterion]
 
+    @field_validator("criteria")
+    @classmethod
+    def _validate_criteria(cls, value: list[RubricCriterion]) -> list[RubricCriterion]:
+        if not value:
+            raise ValueError("Rubric must define at least one criterion")
+        seen: set[str] = set()
+        for c in value:
+            if c.name in seen:
+                raise ValueError(f"Duplicate rubric criterion name: '{c.name}'")
+            seen.add(c.name)
+        return value
+
     @property
     def total_weight(self) -> int:
         return sum(c.weight for c in self.criteria)
@@ -158,6 +170,8 @@ class EvaluationResult(BaseModel):
     lint_report: LintReport
     provider: Optional[str] = None
     model: Optional[str] = None
+    failover_from: Optional[str] = None
+    latency_ms: Optional[float] = None
     assumptions: list[str] = Field(default_factory=list)
     warning: Optional[str] = None
 
@@ -177,6 +191,8 @@ class OptimizationResult(BaseModel):
     optimized_lint: LintReport
     provider: str
     model: str
+    failover_from: Optional[str] = None
+    latency_ms: Optional[float] = None
     assumptions: list[str] = Field(default_factory=list)
     token_delta: int
     usage: Optional[dict[str, int]] = None
@@ -204,6 +220,8 @@ class TestCaseResult(BaseModel):
     test_case_id: str
     prompt_label: str
     rendered_prompt: str
+    provider: Optional[str] = None
+    model: Optional[str] = None
     output: Optional[str] = None
     latency_ms: Optional[float] = None
     usage: Optional[dict[str, int]] = None
@@ -226,6 +244,7 @@ class TestRunReport(BaseModel):
     pass_rate: float
     avg_latency_ms: Optional[float] = None
     total_tokens: Optional[int] = None
+    tokens_partial: bool = False
     results: list[TestCaseResult] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
 

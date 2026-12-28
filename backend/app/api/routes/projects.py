@@ -16,30 +16,16 @@ from app.api.models import (
     PromptHistoryResponse,
     UploadContextResponse,
 )
-from app.core.auth import ClerkUser, clerk_user_id_to_uuid, get_current_user
+from app.api.routes._helpers import verify_project_owner
+from app.core.auth import ClerkUser, get_current_user
 from app.core.config import get_settings
-from app.core.security import sanitize_filename, validate_uuid
+from app.core.security import sanitize_filename
 from app.core.supabase_client import SupabaseService, get_supabase_service
 from app.services.ingestion import FileIngestionService
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/projects", tags=["projects"])
-
-
-async def _verify_project_owner(
-    project_id: str,
-    user: ClerkUser,
-    supabase: SupabaseService,
-) -> dict:
-    """Validate project UUID, existence, and ownership. Returns project record."""
-    normalized_id = validate_uuid(project_id, field_name="project_id")
-    project = await supabase.get_project(normalized_id)
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
-    if project.get("user_id") != clerk_user_id_to_uuid(user.id):
-        raise HTTPException(status_code=403, detail="Access denied")
-    return project
 
 
 @router.post("", response_model=ProjectResponse, status_code=201)
@@ -99,7 +85,7 @@ async def get_project(
 ):
     """Get details for a specific project."""
     try:
-        project = await _verify_project_owner(project_id, user, supabase)
+        project = await verify_project_owner(supabase, project_id, user.id)
         return ProjectResponse(
             id=project["id"],
             name=project["name"],
@@ -122,7 +108,7 @@ async def delete_project(
 ):
     """Delete a project along with its history, vectors, metadata, and stored files."""
     try:
-        project = await _verify_project_owner(project_id, user, supabase)
+        project = await verify_project_owner(supabase, project_id, user.id)
         await supabase.delete_project(project["id"], user_id=user.id)
         return {"message": "Project deleted successfully"}
     except HTTPException:
@@ -143,7 +129,7 @@ async def get_prompt_history(
 ):
     """Get prompt history for a specific project."""
     try:
-        project = await _verify_project_owner(project_id, user, supabase)
+        project = await verify_project_owner(supabase, project_id, user.id)
         history = await supabase.get_prompt_history(project["id"], limit)
         return PromptHistoryResponse(
             history=[
@@ -176,7 +162,7 @@ async def list_project_files(
 ):
     """List uploaded context files for a specific project."""
     try:
-        project = await _verify_project_owner(project_id, user, supabase)
+        project = await verify_project_owner(supabase, project_id, user.id)
         files = await supabase.list_project_files(user.id, project["id"])
         return ProjectFilesResponse(
             files=[
@@ -207,9 +193,11 @@ async def delete_project_file(
 ):
     """Delete a context file, its vectors, and its metadata record from a project."""
     try:
-        project = await _verify_project_owner(project_id, user, supabase)
+        project = await verify_project_owner(supabase, project_id, user.id)
         safe_name = sanitize_filename(filename)
-        await supabase.delete_project_file(user.id, project["id"], safe_name)
+        deleted = await supabase.delete_project_file(user.id, project["id"], safe_name)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="File not found")
         return {"message": f"Deleted {safe_name}", "filename": safe_name}
     except HTTPException:
         raise
@@ -251,7 +239,7 @@ async def upload_context_file(
 ):
     """Upload, validate, extract, chunk, and optionally embed a project context file."""
     try:
-        project = await _verify_project_owner(project_id, user, supabase)
+        project = await verify_project_owner(supabase, project_id, user.id)
         content = await _read_upload_with_limit(file, get_settings().max_upload_size_mb)
         ingestion = FileIngestionService(supabase=supabase)
 

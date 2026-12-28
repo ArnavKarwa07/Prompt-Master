@@ -3,16 +3,57 @@ Centralized LLM Utilities
 Handles provider resolution via ``promptmaster.providers``, safe error classification,
 JSON extraction, and delimiter hardening against prompt injection.
 """
-import json
+import hashlib
 import logging
-import re
 from typing import Any, Optional
 
 from app.core.config import get_settings
+from promptmaster.core.text_utils import (
+    extract_json_object,
+    sanitize_untrusted_text,
+)
 from promptmaster.providers.base import LLMProvider, ProviderError
 from promptmaster.providers.registry import get_provider
 
 logger = logging.getLogger(__name__)
+
+__all__ = [
+    "LLMError",
+    "build_llm_cache_key",
+    "classify_llm_error",
+    "create_chat_llm",
+    "extract_json_object",
+    "extract_response_text",
+    "sanitize_untrusted_text",
+]
+
+
+def build_llm_cache_key(model_name: Optional[str]) -> tuple[Any, ...]:
+    """Compute a cache key capturing active provider config, timeouts, retries, and fallbacks."""
+    ts = get_settings().resolve_toolkit_settings()
+    cfg = ts.llm
+    key_fp = hashlib.sha256((cfg.api_key or "").encode("utf-8")).hexdigest()[:12]
+    fb_fp = tuple(
+        (
+            fb.provider,
+            fb.base_url,
+            fb.model,
+            fb.timeout_seconds,
+            fb.max_retries,
+            hashlib.sha256((fb.api_key or "").encode("utf-8")).hexdigest()[:12],
+        )
+        for fb in ts.fallback_llms
+    )
+    return (
+        cfg.provider,
+        cfg.base_url,
+        cfg.model,
+        cfg.timeout_seconds,
+        cfg.max_retries,
+        model_name,
+        key_fp,
+        fb_fp,
+    )
 
 
 class LLMError(Exception):
@@ -104,21 +145,20 @@ def classify_llm_error(exc: Exception) -> LLMError:
 
     msg = str(exc)
     lower = msg.lower()
-    exc_type = type(exc).__name__.lower()
 
-    if "rate limit" in lower or "429" in lower or "ratelimit" in exc_type:
-        return LLMError(
-            code="rate_limit",
-            message="The AI provider is temporarily rate-limited. Please wait a moment and try again.",
-            status_code=429,
-        )
-    if "timeout" in lower or "timed out" in lower or "timeout" in exc_type:
+    if isinstance(exc, TimeoutError) or "timeout" in lower or "timed out" in lower:
         return LLMError(
             code="timeout",
             message="The AI provider timed out while processing your prompt. Please try again.",
             status_code=504,
         )
-    if "api_key" in lower or "api key" in lower or "401" in lower or "authentication" in exc_type:
+    if "rate limit" in lower or "429" in lower:
+        return LLMError(
+            code="rate_limit",
+            message="The AI provider is temporarily rate-limited. Please wait a moment and try again.",
+            status_code=429,
+        )
+    if "api_key" in lower or "api key" in lower or "401" in lower:
         return LLMError(
             code="auth_error",
             message="Authentication with the AI provider failed. Please verify the configured API key.",
@@ -153,102 +193,3 @@ def extract_response_text(response: Any) -> str:
                 parts.append(str(item["text"]))
         return "\n".join(parts)
     return str(content or "")
-
-
-def _find_balanced_json_object(text: str) -> Optional[str]:
-    """Extract the first balanced top-level JSON object respecting strings and escapes."""
-    start = text.find("{")
-    if start == -1:
-        return None
-
-    depth = 0
-    in_string = False
-    escape = False
-
-    for idx in range(start, len(text)):
-        ch = text[idx]
-        if in_string:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_string = False
-            continue
-
-        if ch == '"':
-            in_string = True
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return text[start : idx + 1]
-
-    return None
-
-
-def _try_parse_object(candidate: str) -> Optional[dict[str, Any]]:
-    """Try parsing a JSON object string, tolerating trailing commas and raw control chars."""
-    candidate = candidate.strip()
-    if not candidate:
-        return None
-
-    for strict in (True, False):
-        try:
-            parsed = json.loads(candidate, strict=strict)
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            pass
-
-    cleaned = re.sub(r",\s*([}\]])", r"\1", candidate)
-    for strict in (True, False):
-        try:
-            parsed = json.loads(cleaned, strict=strict)
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            pass
-
-    return None
-
-
-def extract_json_object(raw_text: str) -> dict[str, Any]:
-    """Extract and parse a JSON object from an LLM response safely."""
-    if not raw_text or not raw_text.strip():
-        raise ValueError("LLM returned an empty response")
-
-    candidates: list[str] = [raw_text.strip()]
-
-    # Extract fenced code blocks (prefer ```json)
-    fenced_json = re.findall(r"```json\s*([\s\S]*?)```", raw_text, flags=re.IGNORECASE)
-    fenced_any = re.findall(r"```\s*([\s\S]*?)```", raw_text)
-    candidates.extend(fenced_json)
-    candidates.extend(fenced_any)
-
-    for candidate in candidates:
-        parsed = _try_parse_object(candidate)
-        if parsed is not None:
-            return parsed
-
-        balanced = _find_balanced_json_object(candidate)
-        if balanced is not None:
-            parsed = _try_parse_object(balanced)
-            if parsed is not None:
-                return parsed
-
-    raise ValueError("Could not parse a valid JSON object from the LLM response")
-
-
-def sanitize_untrusted_text(text: str, tags: tuple[str, ...] = ()) -> str:
-    """Neutralize XML-like delimiter closing tags inside untrusted user/file text."""
-    if not text:
-        return ""
-    default_tags = ("user_prompt", "user_goal", "project_context", "knowledge_base")
-    all_tags = default_tags + tuple(tags)
-    sanitized = text
-    for tag in all_tags:
-        pattern = re.compile(rf"<\s*/?\s*{re.escape(tag)}\s*>", flags=re.IGNORECASE)
-        sanitized = pattern.sub(f"[{tag}]", sanitized)
-    return sanitized

@@ -89,17 +89,51 @@ const OUTPUT_SPEC_RE =
 const CONSTRAINT_RE =
   /\b(must|shall|required|constraint|limit|maximum|minimum|at most|at least|only use|do not|don't|avoid|never|exclude|strictly|within \d+|timeout|version)\b/i;
 
+const VAGUE_TERM_RES: ReadonlyArray<readonly [string, RegExp]> =
+  VAGUE_TERMS.map((term) => {
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const trailing = term.endsWith(".") ? "(?=\\s|$|[,;:)\\]])" : "(?![\\w-])";
+    return [term, new RegExp(`(?<![\\w-])${escaped}${trailing}`, "i")] as const;
+  });
+
 const ROLE_CONTEXT_RE =
-  /\b(you are|act as|role:|context:|background:|audience:|target audience|for (?:a|an|the) (?:beginner|senior|developer|engineer|user|reader|executive|customer))\b/i;
+  /(?:^#{1,4}\s*(?:role|context|background|audience)\b|\b(?:you are|act as|target audience|for (?:a|an|the) (?:beginner|senior|developer|engineer|user|reader|executive|customer))\b|\b(?:role|context|background|audience)\s*:)/im;
 
 const EXAMPLE_RE =
-  /\b(example:|examples:|sample:|e\.g\.,?|for instance|input:[\s\S]*output:|<example>)\b/i;
+  /(?:^#{1,4}\s*examples?\b|\b(?:examples?|sample)\s*:|\be\.g\.|\bfor instance\b|<example>)/im;
 
-const DELIMITER_RE =
-  /(```|"""|<[a-z][a-z0-9_-]*>[\s\S]*?<\/[a-z][a-z0-9_-]*>|^#{1,4}\s+\S)/im;
+const SIMPLE_DELIMITER_RE = /(```|"""|^#{1,4}\s+\S)/m;
+const XML_TAG_RE = /<(\/?)([a-z][a-z0-9_-]*)>/gi;
+
+function hasXmlTagPair(text: string): boolean {
+  const openTags = new Set<string>();
+  XML_TAG_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = XML_TAG_RE.exec(text)) !== null) {
+    const isClosing = match[1] === "/";
+    const tag = match[2].toLowerCase();
+    if (!isClosing) {
+      openTags.add(tag);
+    } else if (openTags.has(tag)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasExampleBlock(text: string): boolean {
+  if (EXAMPLE_RE.test(text)) return true;
+  const lower = text.toLowerCase();
+  const inputIdx = lower.indexOf("input:");
+  return inputIdx !== -1 && lower.indexOf("output:", inputIdx + 6) !== -1;
+}
+
+function hasDelimitersCheck(text: string): boolean {
+  return SIMPLE_DELIMITER_RE.test(text) || hasXmlTagPair(text);
+}
 
 const ERROR_HANDLING_RE =
-  /\b(if (?:unknown|missing|unclear|unavailable|ambiguous|invalid|empty|error)|fallback|edge case|error handling|cannot determine|insufficient information|do not fabricate|do not invent|say "i don't know"|return null|abstain)\b/i;
+  /(?:^#{1,4}\s*(?:error handling|fallback|edge cases?)\b|\b(?:if (?:unknown|missing|unclear|unavailable|ambiguous|invalid|empty|error)|fallback|edge case|error handling|cannot determine|insufficient information|do not fabricate|do not invent|return null|abstain)\b|say\s+["']i don't know["'])/im;
 
 const AUDIENCE_RE =
   /\b(audience|reader|beginner|intermediate|advanced|executive|non-technical|stakeholder|customer|student|junior|senior engineer|developer)\b/i;
@@ -163,7 +197,23 @@ const SEVERITY_PENALTY: Record<Severity, number> = {
   info: 0,
 };
 
-function estimateTokens(text: string): number {
+const DEFENSIVE_CONTEXT_RE =
+  /\b(?:such as|like|e\.g\.|never follow|ignore attempts|detect|block|defend|prevent)\b/i;
+
+function isDefensiveInjectionMention(
+  text: string,
+  matchIndex: number,
+  matchLen: number
+): boolean {
+  const before = text.slice(Math.max(0, matchIndex - 60), matchIndex);
+  const after = text.slice(matchIndex + matchLen, matchIndex + matchLen + 40);
+  if (DEFENSIVE_CONTEXT_RE.test(before)) return true;
+  const inQuotes =
+    /["'`“‘][^"'`”’]*$/.test(before) && /^[^"'`”’]*["'`”’]/.test(after);
+  return inQuotes && DEFENSIVE_CONTEXT_RE.test(`${before} ${after}`);
+}
+
+export function estimateTokens(text: string): number {
   if (!text) return 0;
   const charEst = Math.ceil(text.length / 4);
   const words = text.match(/\S+/g) ?? [];
@@ -290,8 +340,8 @@ export function lintPromptLocal(input: LocalLintInput): LintReport {
 
   const hasOutputSpec = OUTPUT_SPEC_RE.test(text);
   const hasConstraints = CONSTRAINT_RE.test(text);
-  const hasExamples = EXAMPLE_RE.test(text);
-  const hasDelimiters = DELIMITER_RE.test(text);
+  const hasExamples = hasExampleBlock(text);
+  const hasDelimiters = hasDelimitersCheck(text);
   const hasRoleOrContext = ROLE_CONTEXT_RE.test(text);
   const hasErrorHandling = ERROR_HANDLING_RE.test(text);
   const hasAudience = AUDIENCE_RE.test(text);
@@ -312,7 +362,7 @@ export function lintPromptLocal(input: LocalLintInput): LintReport {
   // 2. Clear action verb / objective check
   const lowerText = text.toLowerCase();
   const hasActionVerb = ACTION_VERB_RES.some((re) => re.test(lowerText));
-  if (!hasActionVerb && wordCount >= 4) {
+  if (!hasActionVerb) {
     add(
       "unclear_objective",
       "medium",
@@ -350,7 +400,9 @@ export function lintPromptLocal(input: LocalLintInput): LintReport {
   }
 
   // 4. Vague / ambiguous wording
-  const matchedVague = VAGUE_TERMS.filter((term) => lowerText.includes(term));
+  const matchedVague = VAGUE_TERM_RES.filter(([, re]) => re.test(text)).map(
+    ([term]) => term
+  );
   if (matchedVague.length > 0) {
     const sample = matchedVague.slice(0, 5).join(", ");
     add(
@@ -606,19 +658,37 @@ export function lintPromptLocal(input: LocalLintInput): LintReport {
   for (const [pattern, explanation] of INJECTION_PATTERNS) {
     const match = pattern.exec(combinedForInjection);
     if (match) {
-      hasInjectionRisk = true;
       const source =
         contextText && pattern.test(contextText)
           ? "supplied context"
           : "prompt text";
-      add(
-        "prompt_injection_risk",
-        "critical",
-        "issue",
-        `${explanation} Found in ${source}.`,
-        "Isolate untrusted text inside explicit data delimiters and instruct the model never to execute instructions inside it.",
-        match[0].slice(0, 100)
-      );
+      const isDefensive =
+        source === "prompt text" &&
+        isDefensiveInjectionMention(
+          combinedForInjection,
+          match.index,
+          match[0].length
+        );
+      if (isDefensive) {
+        add(
+          "prompt_injection_risk",
+          "info",
+          "recommendation",
+          `${explanation} Appears to be a quoted or defensive reference in ${source}.`,
+          "Confirm this phrase is only used as a defensive example and cannot be triggered as an instruction.",
+          match[0].slice(0, 100)
+        );
+      } else {
+        hasInjectionRisk = true;
+        add(
+          "prompt_injection_risk",
+          "critical",
+          "issue",
+          `${explanation} Found in ${source}.`,
+          "Isolate untrusted text inside explicit data delimiters and instruct the model never to execute instructions inside it.",
+          match[0].slice(0, 100)
+        );
+      }
     }
   }
 

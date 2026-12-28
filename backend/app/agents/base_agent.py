@@ -3,7 +3,6 @@ Base Agent Module
 Defines the abstract base class for all specialized prompt optimization agents.
 """
 from abc import ABC, abstractmethod
-import hashlib
 import logging
 from typing import Any, Optional, TypedDict
 
@@ -12,6 +11,7 @@ from pydantic import BaseModel
 from app.core.config import get_settings
 from app.core.llm import (
     LLMError,
+    build_llm_cache_key,
     classify_llm_error,
     create_chat_llm,
     extract_json_object,
@@ -68,11 +68,7 @@ class BaseAgent(ABC):
             # Preserve directly injected mock clients used in unit tests.
             return self._llm
 
-        ts = get_settings().resolve_toolkit_settings()
-        cfg = ts.llm
-        key_fp = hashlib.sha256((cfg.api_key or "").encode("utf-8")).hexdigest()[:12]
-        fb_fp = tuple((fb.provider, fb.model) for fb in ts.fallback_llms)
-        cache_key = (cfg.provider, cfg.base_url, cfg.model, self.model_name, key_fp, fb_fp)
+        cache_key = build_llm_cache_key(self.model_name)
         if self._llm is None or self._llm_cache_key != cache_key:
             self._llm = create_chat_llm(
                 model_name=self.model_name,

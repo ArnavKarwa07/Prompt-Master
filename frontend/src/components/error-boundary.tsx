@@ -1,6 +1,7 @@
 "use client";
 
 import { Component, ReactNode } from "react";
+import Link from "next/link";
 import { AlertTriangle, RefreshCw, Home } from "lucide-react";
 
 interface ErrorBoundaryProps {
@@ -79,14 +80,14 @@ export class ErrorBoundary extends Component<
                 <RefreshCw className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span>Try Again</span>
               </button>
-              <button
-                type="button"
-                onClick={() => (window.location.href = "/")}
-                className="slush-cta flex-1 min-h-[44px] inline-flex items-center justify-center gap-2 rounded-full border border-black bg-black px-5 py-2.5 text-sm font-semibold text-white hover:bg-black/85 transition-colors cursor-pointer"
+              <Link
+                href="/"
+                onClick={this.handleReset}
+                className="slush-cta flex-1 min-h-[44px] inline-flex items-center justify-center gap-2 rounded-full border border-black bg-black px-5 py-2.5 text-sm font-semibold text-white hover:bg-black/85 transition-colors"
               >
                 <Home className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span>Go Home</span>
-              </button>
+              </Link>
             </div>
           </div>
         </div>

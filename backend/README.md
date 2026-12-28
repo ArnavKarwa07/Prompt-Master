@@ -6,9 +6,9 @@
 
 - Python 3.11+
 - pip or uv package manager
-- Supabase project
-- Groq API key
-- Clerk account
+- Optional: An LLM provider key (recommended free default: `GEMINI_API_KEY` for Google Gemini `gemini-3.5-flash-lite`; static toolkit endpoints work with zero keys)
+- Optional: Supabase project (only for authenticated projects, history, and file uploads)
+- Optional: Clerk account (only for protected web API routes)
 
 ### Installation
 
@@ -36,16 +36,14 @@ Copy `.env.example` to `.env` and fill in your credentials:
 cp .env.example .env
 ```
 
-Required environment variables:
+Optional environment variables (see `.env.example` for full preset list):
 
-| Variable               | Description               |
-| ---------------------- | ------------------------- |
-| `GROQ_API_KEY`         | Your Groq API key         |
-| `SUPABASE_URL`         | Supabase project URL      |
-| `SUPABASE_ANON_KEY`    | Supabase anonymous key    |
-| `SUPABASE_SERVICE_KEY` | Supabase service role key |
-| `CLERK_SECRET_KEY`     | Clerk secret key          |
-| `CLERK_JWKS_URL`       | Clerk JWKS endpoint       |
+| Variable | Description |
+| --- | --- |
+| `GEMINI_API_KEY` | Recommended free default (`LLM_PROVIDER=gemini`, `gemini-3.5-flash-lite`) |
+| `LLM_PROVIDER` / `LLM_API_KEY` / `LLM_MODEL` | Any OpenAI-compatible provider (`openrouter`, `groq`, `cerebras`, `mistral`, `nvidia`, `together`, `ollama`, `openai`) |
+| `SUPABASE_URL` / `SUPABASE_ANON_KEY` / `SUPABASE_SERVICE_KEY` | Optional Supabase credentials (projects/history/uploads) |
+| `CLERK_SECRET_KEY` / `CLERK_JWKS_URL` / `CLERK_ISSUER` | Optional Clerk auth credentials (protected routes) |
 
 ### Running the Server
 
@@ -124,13 +122,7 @@ AGENT_REGISTRY = {
 }
 ```
 
-3. Add to workflow in `app/graph/workflow.py`:
-
-```python
-async def my_agent_node(state: GraphState) -> GraphState:
-    agent = get_agent("my_agent")
-    # ... process state
-```
+3. Register the node in `_AGENT_NODES` inside `app/graph/workflow.py` (which routes through the shared `_run_agent_node` helper).
 
 ## API Endpoints
 
@@ -145,7 +137,7 @@ Response:
 ```json
 {
   "status": "healthy",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "agents_available": ["coding", "creative", "analyst", "general"]
 }
 ```

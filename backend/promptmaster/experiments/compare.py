@@ -37,10 +37,17 @@ async def compare_prompts(
     if len(candidates) < 2:
         raise ValueError("Provide at least two prompt candidates to compare")
 
+    seen_labels: set[str] = set()
+    for c in candidates:
+        if c.label in seen_labels:
+            raise ValueError(f"Duplicate candidate label: '{c.label}'")
+        seen_labels.add(c.label)
+
     rubric = custom_rubric if custom_rubric is not None else get_rubric(rubric_id)
     entries: list[CandidateComparisonEntry] = []
     test_runs: list[TestRunReport] = []
     limitations: list[str] = []
+    observed_pairs: set[tuple[str, str]] = set()
 
     run_execution = bool(test_cases)
 
@@ -56,14 +63,17 @@ async def compare_prompts(
         if ev.warning:
             limitations.append(f"[{candidate.label}] {ev.warning}")
 
+        criteria_for_summary = (
+            ev.model_criteria if (use_model_eval and ev.model_criteria) else ev.structural_criteria
+        )
         strengths = [
             f"{c.criterion} ({c.score}/{c.max_score})"
-            for c in sorted(ev.structural_criteria, key=lambda x: x.score / x.max_score, reverse=True)[:2]
+            for c in sorted(criteria_for_summary, key=lambda x: x.score / x.max_score, reverse=True)[:2]
             if (c.score / c.max_score) >= 0.75
         ]
         weaknesses = [
             f"{c.criterion} ({c.score}/{c.max_score}): {c.evidence}"
-            for c in sorted(ev.structural_criteria, key=lambda x: x.score / x.max_score)[:2]
+            for c in sorted(criteria_for_summary, key=lambda x: x.score / x.max_score)[:2]
             if (c.score / c.max_score) < 0.75
         ]
 
@@ -84,6 +94,11 @@ async def compare_prompts(
             pass_rate = run_report.pass_rate
             avg_latency = run_report.avg_latency_ms
             total_tokens = run_report.total_tokens
+            for res in run_report.results:
+                if res.provider and res.model:
+                    observed_pairs.add((res.provider, res.model))
+            if not any(res.provider and res.model for res in run_report.results):
+                observed_pairs.add((run_report.provider, run_report.model))
 
         entries.append(
             CandidateComparisonEntry(
@@ -99,6 +114,12 @@ async def compare_prompts(
                 strengths=strengths,
                 weaknesses=weaknesses,
             )
+        )
+
+    if len(observed_pairs) > 1:
+        pair_list = ", ".join(f"{p}/{m}" for p, m in sorted(observed_pairs))
+        limitations.append(
+            f"Heterogeneous models executed across candidates ({pair_list}); compare pass rates and latencies cautiously."
         )
 
     if run_execution:

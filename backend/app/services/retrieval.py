@@ -110,7 +110,6 @@ class TfidfIndex(Generic[T]):
                 self._doc_norms.append(0.0)
                 continue
             counts = Counter(tokens)
-            total = len(tokens)
             weights = {
                 term: (1.0 + math.log(freq)) * self._idf[term]
                 for term, freq in counts.items()

@@ -1,31 +1,13 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { AlertTriangle, RefreshCw } from "lucide-react";
+import { AlertTriangle, Loader2, RefreshCw } from "lucide-react";
+import { api } from "@/lib/api";
 
-const RAW_API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api/v1";
-
-const HEALTH_URL = `${RAW_API_BASE_URL.replace(/\/+$/, "").replace(
-  /\/api\/v1$/,
-  ""
-)}/health`;
-
-const FETCH_TIMEOUT_MS = 20_000;
 const COLD_START_RETRY_DELAY_MS = 3_000;
+const WAKING_NOTICE_DELAY_MS = 4_000;
 
 type BackendStatus = "checking" | "ready" | "offline";
-
-async function pingHealth(): Promise<void> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-  try {
-    const res = await fetch(HEALTH_URL, { signal: controller.signal });
-    if (!res.ok) throw new Error(`Health check returned ${res.status}`);
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 /**
  * Non-blocking backend probe: renders the app immediately so users are never
@@ -34,6 +16,7 @@ async function pingHealth(): Promise<void> {
  */
 export function BackendGate({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<BackendStatus>("checking");
+  const [showWaking, setShowWaking] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const mountedRef = useRef(true);
 
@@ -41,20 +24,36 @@ export function BackendGate({ children }: { children: ReactNode }) {
     mountedRef.current = true;
     let active = true;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    const controller = new AbortController();
 
-    pingHealth()
+    const wakingTimer = setTimeout(() => {
+      if (active && mountedRef.current) setShowWaking(true);
+    }, WAKING_NOTICE_DELAY_MS);
+
+    api
+      .healthCheck(controller.signal)
       .then(() => {
-        if (active && mountedRef.current) setStatus("ready");
+        if (active && mountedRef.current) {
+          setStatus("ready");
+          setShowWaking(false);
+        }
       })
       .catch(() => {
         if (!active || !mountedRef.current) return;
         retryTimer = setTimeout(() => {
-          pingHealth()
+          api
+            .healthCheck(controller.signal)
             .then(() => {
-              if (active && mountedRef.current) setStatus("ready");
+              if (active && mountedRef.current) {
+                setStatus("ready");
+                setShowWaking(false);
+              }
             })
             .catch(() => {
-              if (active && mountedRef.current) setStatus("offline");
+              if (active && mountedRef.current) {
+                setStatus("offline");
+                setShowWaking(false);
+              }
             });
         }, COLD_START_RETRY_DELAY_MS);
       });
@@ -62,6 +61,8 @@ export function BackendGate({ children }: { children: ReactNode }) {
     return () => {
       active = false;
       mountedRef.current = false;
+      controller.abort();
+      clearTimeout(wakingTimer);
       if (retryTimer !== null) clearTimeout(retryTimer);
     };
   }, []);
@@ -69,8 +70,11 @@ export function BackendGate({ children }: { children: ReactNode }) {
   const handleRetry = useCallback(async () => {
     setRetrying(true);
     try {
-      await pingHealth();
-      if (mountedRef.current) setStatus("ready");
+      await api.healthCheck();
+      if (mountedRef.current) {
+        setStatus("ready");
+        setShowWaking(false);
+      }
     } catch {
       if (mountedRef.current) setStatus("offline");
     } finally {
@@ -80,6 +84,18 @@ export function BackendGate({ children }: { children: ReactNode }) {
 
   return (
     <>
+      {status === "checking" && showWaking && (
+        <div className="bg-[#ffffff] border-b border-black px-4 py-2">
+          <div
+            role="status"
+            aria-live="polite"
+            className="max-w-[1440px] mx-auto flex items-center justify-center gap-2 rounded-full border border-black bg-[#e9e9e9] text-[#000000] py-1.5 px-4 text-tier-caption font-medium"
+          >
+            <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
+            <span>Backend waking up… (local linting still works instantly)</span>
+          </div>
+        </div>
+      )}
       {status === "offline" && (
         <div className="bg-[#ffffff] border-b border-black px-4 py-2.5">
           <div
@@ -89,7 +105,7 @@ export function BackendGate({ children }: { children: ReactNode }) {
           >
             <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span className="font-medium">
-              Unable to reach the Prompt Master server right now. Check your connection and try again.
+              Backend server is currently unreachable — local lint and export still work offline.
             </span>
             <button
               type="button"

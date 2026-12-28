@@ -78,6 +78,73 @@ export function setHandoff(
   }
 }
 
+const VALID_HANDOFF_SOURCES = new Set<WorkspaceHandoffPayload["source"]>([
+  "workbench",
+  "builder",
+  "compare",
+  "templates",
+  "history",
+]);
+
+const STRING_HANDOFF_KEYS = [
+  "prompt",
+  "objective",
+  "taskType",
+  "rubricId",
+  "candidateA",
+  "candidateB",
+  "candidateLabel",
+  "templateId",
+  "notes",
+  "createdAt",
+] as const;
+
+export function sanitizeHandoffPayload(
+  raw: Record<string, unknown>
+): WorkspaceHandoffPayload | null {
+  const out: WorkspaceHandoffPayload = {};
+
+  for (const key of STRING_HANDOFF_KEYS) {
+    const val = raw[key];
+    if (typeof val === "string") {
+      out[key] = val;
+    }
+  }
+
+  if (isRecord(raw.variables)) {
+    const vars: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw.variables)) {
+      if (typeof v === "string") {
+        vars[k] = v;
+      }
+    }
+    if (Object.keys(vars).length > 0) {
+      out.variables = vars;
+    }
+  }
+
+  if (
+    typeof raw.source === "string" &&
+    VALID_HANDOFF_SOURCES.has(raw.source as WorkspaceHandoffPayload["source"])
+  ) {
+    out.source = raw.source as WorkspaceHandoffPayload["source"];
+  }
+
+  const hasContent =
+    out.prompt !== undefined ||
+    out.objective !== undefined ||
+    out.taskType !== undefined ||
+    out.rubricId !== undefined ||
+    out.candidateA !== undefined ||
+    out.candidateB !== undefined ||
+    out.candidateLabel !== undefined ||
+    out.templateId !== undefined ||
+    out.variables !== undefined ||
+    out.notes !== undefined;
+
+  return hasContent ? out : null;
+}
+
 export function consumeHandoff(
   target: HandoffTarget
 ): WorkspaceHandoffPayload | null {
@@ -89,7 +156,7 @@ export function consumeHandoff(
     if (!raw) return null;
     storage.removeItem(key);
     const parsed: unknown = JSON.parse(raw);
-    return isRecord(parsed) ? (parsed as WorkspaceHandoffPayload) : null;
+    return isRecord(parsed) ? sanitizeHandoffPayload(parsed) : null;
   } catch {
     try {
       storage.removeItem(key);
@@ -172,7 +239,7 @@ export function decodeShareState(
   try {
     const json = base64UrlToUtf8(encoded);
     const parsed: unknown = JSON.parse(json);
-    return isRecord(parsed) ? (parsed as WorkspaceHandoffPayload) : null;
+    return isRecord(parsed) ? sanitizeHandoffPayload(parsed) : null;
   } catch {
     return null;
   }

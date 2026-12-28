@@ -1,5 +1,6 @@
 """Template rendering with strict required/type variable validation."""
 import json
+import math
 import re
 from typing import Any
 
@@ -14,7 +15,7 @@ def _check_type(spec: TemplateVariableSpec, value: Any) -> bool:
     if spec.type == "integer":
         return isinstance(value, int) and not isinstance(value, bool)
     if spec.type == "number":
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
     if spec.type == "boolean":
         return isinstance(value, bool)
     if spec.type == "list":

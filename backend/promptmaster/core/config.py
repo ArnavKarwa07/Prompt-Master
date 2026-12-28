@@ -8,6 +8,7 @@ CEREBRAS_API_KEY, MISTRAL_API_KEY, NVIDIA_API_KEY, OPENAI_API_KEY, and
 zero-key local Ollama.
 """
 from functools import lru_cache
+import math
 import os
 from pathlib import Path
 from typing import Mapping, Optional
@@ -29,6 +30,7 @@ def _clean(value: Optional[str]) -> Optional[str]:
         "your_cerebras_api_key_here",
         "your_mistral_api_key_here",
         "your_nvidia_api_key_here",
+        "your_together_api_key_here",
         "your_llm_api_key_here",
         "your_api_key_here",
     }
@@ -72,7 +74,7 @@ def _parse_positive_float(raw: Optional[str], default: float) -> float:
         value = float(raw)
     except (ValueError, TypeError):
         return default
-    return value if value > 0 else default
+    return value if (math.isfinite(value) and value > 0) else default
 
 
 def _parse_bounded_int(
@@ -109,6 +111,7 @@ _PROVIDER_KEY_ENVS: list[tuple[str, str]] = [
 _EXPLICIT_PROVIDER_KEY_ENVS: dict[str, str] = {
     **dict(_PROVIDER_KEY_ENVS),
     "openai": "OPENAI_API_KEY",
+    "together": "TOGETHER_API_KEY",
 }
 
 
@@ -179,7 +182,10 @@ def resolve_provider_config(
     if prefix != "LLM":
         base_cfg = resolve_provider_config("LLM", env=env)
         provider = (provider_raw or base_cfg.provider).lower()
-        resolved_key = api_key or (base_cfg.api_key if provider == base_cfg.provider else None)
+        same_endpoint = not base_url or base_url.rstrip("/") == base_cfg.base_url
+        resolved_key = api_key or (
+            base_cfg.api_key if (provider == base_cfg.provider and same_endpoint) else None
+        )
         if not resolved_key:
             env_lookup = _EXPLICIT_PROVIDER_KEY_ENVS.get(provider)
             if env_lookup:
