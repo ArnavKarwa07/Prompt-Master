@@ -31,14 +31,18 @@ services:
         sync: false
       - key: LLM_MODEL
         value: gemini-3.5-flash-lite
-      # Optional Groq fallback (retired Llama 3.1/3.3 free tier in Aug 2026).
-      # To switch, set LLM_PROVIDER=groq, LLM_MODEL=openai/gpt-oss-120b, and provide GROQ_API_KEY.
-      - key: GROQ_API_KEY
+      # Optional comma-separated fallback providers tried if the primary LLM fails
+      # (e.g., groq,openrouter,cerebras,mistral,nvidia).
+      - key: LLM_FALLBACK_PROVIDERS
         sync: false
-      - key: PRIMARY_MODEL
-        value: openai/gpt-oss-120b
-      - key: SECONDARY_MODEL
-        value: openai/gpt-oss-20b
+      # Optional fallback provider keys (only needed if listed in LLM_FALLBACK_PROVIDERS
+      # or when overriding LLM_PROVIDER; note Groq retired Llama 3.1/3.3 free tier in Aug 2026).
+      # - key: GROQ_API_KEY
+      #   sync: false
+      # - key: PRIMARY_MODEL
+      #   value: openai/gpt-oss-120b
+      # - key: SECONDARY_MODEL
+      #   value: openai/gpt-oss-20b
       # Optional Supabase (authenticated web workspace features only)
       - key: SUPABASE_URL
         sync: false
@@ -53,7 +57,11 @@ services:
         sync: false
       - key: CLERK_ISSUER
         sync: false
-      # Optional embeddings for project file pgvector RAG (falls back to TF-IDF when unset)
+      # Optional embeddings for project file pgvector RAG (falls back to lexical TF-IDF when unset).
+      # With EMBEDDING_PROVIDER=auto, Gemini free embeddings (`gemini-embedding-001`) are used
+      # automatically when GEMINI_API_KEY is set and no OpenAI/embedding key is configured.
+      # Ensure EMBEDDING_DIMENSION matches your Supabase user_context_vectors vector(...) column
+      # (gemini-embedding-001 supports MRL dimensions scaling, including 1536 and 768).
       - key: EMBEDDING_PROVIDER
         value: auto
       - key: EMBEDDING_API_KEY
@@ -62,6 +70,8 @@ services:
         value: https://api.openai.com/v1
       - key: EMBEDDING_MODEL
         value: text-embedding-3-small
+      # - key: EMBEDDING_DIMENSION
+      #   value: "768" # Optional: only if your pgvector column is vector(768) instead of vector(1536)
 
   # Optional standalone remote Streamable HTTP MCP service (uncomment to provision):
   # - type: web

@@ -260,8 +260,26 @@ class ApiClient {
             errorBody,
             `API Error: ${response.status}`
           );
-          const err = new Error(message);
-          (err as Error & { status?: number }).status = response.status;
+          const err = new Error(message) as Error & {
+            status?: number;
+            retryAfterSeconds?: number;
+          };
+          err.status = response.status;
+          const retryAfterRaw = response.headers?.get("Retry-After");
+          if (retryAfterRaw) {
+            const parsedSeconds = Number(retryAfterRaw);
+            if (Number.isFinite(parsedSeconds) && parsedSeconds >= 0) {
+              err.retryAfterSeconds = Math.ceil(parsedSeconds);
+            } else {
+              const retryDate = Date.parse(retryAfterRaw);
+              if (!Number.isNaN(retryDate)) {
+                err.retryAfterSeconds = Math.max(
+                  0,
+                  Math.ceil((retryDate - Date.now()) / 1000)
+                );
+              }
+            }
+          }
           throw err;
         }
 

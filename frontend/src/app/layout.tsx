@@ -9,8 +9,6 @@ import { ClerkStatusProvider } from "@/components/clerk-status";
 import { isClerkServerConfigured } from "@/lib/auth-config";
 import "./globals.css";
 
-export const dynamic = "force-dynamic";
-
 const antonio = Antonio({
   variable: "--font-antonio",
   subsets: ["latin"],

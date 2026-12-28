@@ -1,10 +1,9 @@
 """
-LangGraph Workflow
-Defines the multi-agent prompt optimization graph with supervisor routing and RAG.
+Prompt Optimization Orchestrator
+Sequential async workflow running Supervisor -> RAG -> specialized Agent
+powered directly by ``promptmaster.providers``.
 """
 from typing import Optional, TypedDict
-
-from langgraph.graph import END, StateGraph
 
 from app.agents import AGENT_REGISTRY, AgentState, get_agent
 from app.graph.rag_node import get_rag_node
@@ -12,7 +11,7 @@ from app.graph.supervisor import get_supervisor
 
 
 class GraphState(TypedDict):
-    """State flowing through the LangGraph workflow."""
+    """State flowing through the prompt optimization workflow."""
 
     # Input
     prompt: str
@@ -41,6 +40,7 @@ class GraphState(TypedDict):
     optimized_prompt: Optional[str]
     error: Optional[str]
     error_status_code: Optional[int]
+    error_retry_after: Optional[float]
 
 
 async def supervisor_node(state: GraphState) -> GraphState:
@@ -126,6 +126,7 @@ async def _run_agent_node(agent_type: str, state: GraphState) -> GraphState:
         "project_context": state.get("project_context"),
         "error": None,
         "error_status_code": None,
+        "error_retry_after": None,
     }
     result = await agent.evaluate(agent_state)
     return {
@@ -137,6 +138,7 @@ async def _run_agent_node(agent_type: str, state: GraphState) -> GraphState:
         "optimized_prompt": result.get("optimized_prompt"),
         "error": result.get("error"),
         "error_status_code": result.get("error_status_code"),
+        "error_retry_after": result.get("error_retry_after"),
     }
 
 
@@ -156,55 +158,20 @@ async def general_agent_node(state: GraphState) -> GraphState:
     return await _run_agent_node("general", state)
 
 
+_AGENT_NODES = {
+    "coding_agent": coding_agent_node,
+    "creative_agent": creative_agent_node,
+    "analyst_agent": analyst_agent_node,
+    "general_agent": general_agent_node,
+}
+
+
 def route_to_agent(state: GraphState) -> str:
     """Route to the selected specialized agent node (defaults safely to general)."""
     agent = (state.get("selected_agent") or "general").lower()
     if agent not in AGENT_REGISTRY:
         agent = "general"
     return f"{agent}_agent"
-
-
-def build_graph() -> StateGraph:
-    """Build the LangGraph workflow: Entry -> Supervisor -> RAG -> [Agent] -> END."""
-    workflow = StateGraph(GraphState)
-
-    workflow.add_node("supervisor", supervisor_node)
-    workflow.add_node("rag", rag_node)
-    workflow.add_node("coding_agent", coding_agent_node)
-    workflow.add_node("creative_agent", creative_agent_node)
-    workflow.add_node("analyst_agent", analyst_agent_node)
-    workflow.add_node("general_agent", general_agent_node)
-
-    workflow.set_entry_point("supervisor")
-    workflow.add_edge("supervisor", "rag")
-    workflow.add_conditional_edges(
-        "rag",
-        route_to_agent,
-        {
-            "coding_agent": "coding_agent",
-            "creative_agent": "creative_agent",
-            "analyst_agent": "analyst_agent",
-            "general_agent": "general_agent",
-        },
-    )
-
-    workflow.add_edge("coding_agent", END)
-    workflow.add_edge("creative_agent", END)
-    workflow.add_edge("analyst_agent", END)
-    workflow.add_edge("general_agent", END)
-
-    return workflow
-
-
-_compiled_graph = None
-
-
-def get_graph():
-    """Get or create the compiled LangGraph singleton."""
-    global _compiled_graph
-    if _compiled_graph is None:
-        _compiled_graph = build_graph().compile()
-    return _compiled_graph
 
 
 async def run_prompt_optimization(
@@ -215,10 +182,8 @@ async def run_prompt_optimization(
     user_id: Optional[str] = None,
     project_id: Optional[str] = None,
 ) -> dict:
-    """Run the complete prompt optimization workflow."""
-    graph = get_graph()
-
-    initial_state: GraphState = {
+    """Run the complete prompt optimization workflow: Supervisor -> RAG -> Agent."""
+    state: GraphState = {
         "prompt": prompt,
         "goal": goal,
         "force_agent": force_agent,
@@ -239,9 +204,13 @@ async def run_prompt_optimization(
         "optimized_prompt": None,
         "error": None,
         "error_status_code": None,
+        "error_retry_after": None,
     }
 
-    result = await graph.ainvoke(initial_state)
+    state = await supervisor_node(state)
+    state = await rag_node(state)
+    target_node = _AGENT_NODES[route_to_agent(state)]
+    result = await target_node(state)
 
     return {
         "prompt": result["prompt"],
@@ -260,4 +229,5 @@ async def run_prompt_optimization(
         "context_files_used": result.get("context_files_used") or [],
         "error": result.get("error"),
         "error_status_code": result.get("error_status_code"),
+        "error_retry_after": result.get("error_retry_after"),
     }

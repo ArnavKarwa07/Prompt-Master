@@ -2,6 +2,7 @@
 Clerk Authentication Module
 JWT validation and user extraction for Clerk auth.
 """
+import asyncio
 from functools import lru_cache
 import logging
 from typing import Optional
@@ -57,7 +58,7 @@ async def verify_clerk_token(token: str) -> dict:
     settings = get_settings()
     try:
         jwk_client = get_jwk_client()
-        signing_key = jwk_client.get_signing_key_from_jwt(token)
+        signing_key = await asyncio.to_thread(jwk_client.get_signing_key_from_jwt, token)
 
         decode_options = {"verify_aud": False}
         decode_kwargs: dict = {
@@ -71,6 +72,12 @@ async def verify_clerk_token(token: str) -> dict:
         sub = claims.get("sub")
         if not sub or not isinstance(sub, str):
             raise HTTPException(status_code=401, detail="Invalid authentication token")
+        authorized_parties = settings.clerk_authorized_parties_list
+        if authorized_parties:
+            azp = claims.get("azp")
+            if not isinstance(azp, str) or azp not in authorized_parties:
+                logger.debug("Clerk token azp rejected")
+                raise HTTPException(status_code=401, detail="Invalid authentication token")
         return claims
     except HTTPException:
         raise

@@ -41,7 +41,7 @@ def test_assemble_within_budget_enforces_limit():
     assert "third" not in assembled
 
 
-def test_knowledge_base_loads_modern_and_legacy_markdown():
+def test_knowledge_base_loads_modern_and_legacy_markdown(tmp_path):
     # Default loads the 9 modernized, source-backed promptmaster reference docs
     kb = PromptEngineeringKnowledgeBase()
     assert len(kb.chunks) == 9
@@ -49,11 +49,16 @@ def test_knowledge_base_loads_modern_and_legacy_markdown():
     coding_hits = kb.search("tool calling mcp security", "agent", top_k=3)
     assert len(coding_hits) >= 1
 
-    # Explicit legacy markdown path still parses cleanly including headerless sections
-    legacy_path = kb._get_kb_path()
-    legacy_kb = PromptEngineeringKnowledgeBase(kb_path=legacy_path)
-    assert len(legacy_kb.chunks) >= 20
-    assert "BEST_PRACTICES_CHECKLIST" in {c.section for c in legacy_kb.chunks}
+    # Explicit markdown file path still parses cleanly including headerless sections
+    custom_md = tmp_path / "custom_kb.md"
+    custom_md.write_text(
+        "## SECTION: CORE_TECHNIQUES\n### T1: Zero-Shot\nUse direct verbs.\n\n"
+        "## SECTION: BEST_PRACTICES_CHECKLIST\n1. Clear role\n2. Clear output format\n",
+        encoding="utf-8",
+    )
+    custom_kb = PromptEngineeringKnowledgeBase(kb_path=custom_md)
+    assert len(custom_kb.chunks) == 2
+    assert "BEST_PRACTICES_CHECKLIST" in {c.section for c in custom_kb.chunks}
 
 
 # ============ File Ingestion ============
@@ -131,7 +136,7 @@ async def test_process_file_without_embeddings_uses_tfidf_fallback():
 
     svc = FileIngestionService(supabase=mock_supabase, embedding_service=mock_embed)
     result = await svc.process_file(
-        file_content=b"# Architecture\nFastAPI backend with LangGraph routing.",
+        file_content=b"# Architecture\nFastAPI backend with multi-agent routing.",
         filename="notes.md",
         user_id="user_123",
         project_id="proj_123",

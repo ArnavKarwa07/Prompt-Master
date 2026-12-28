@@ -6,8 +6,6 @@ import hashlib
 import logging
 from typing import Any, Literal, Optional
 
-from langchain_core.messages import HumanMessage, SystemMessage
-
 from app.agents import AGENT_REGISTRY
 from app.core.config import get_settings
 from app.core.llm import (
@@ -18,6 +16,7 @@ from app.core.llm import (
     extract_response_text,
     sanitize_untrusted_text,
 )
+from promptmaster.providers.base import ChatMessage, LLMRequest, ProviderError
 
 logger = logging.getLogger(__name__)
 
@@ -42,9 +41,11 @@ class Supervisor:
         if self._llm is not None and self._llm_cache_key is None:
             return self._llm
 
-        cfg = get_settings().resolve_llm_config()
+        ts = get_settings().resolve_toolkit_settings()
+        cfg = ts.llm
         key_fp = hashlib.sha256((cfg.api_key or "").encode("utf-8")).hexdigest()[:12]
-        cache_key = (cfg.provider, cfg.base_url, cfg.model, self.model_name, key_fp)
+        fb_fp = tuple((fb.provider, fb.model) for fb in ts.fallback_llms)
+        cache_key = (cfg.provider, cfg.base_url, cfg.model, self.model_name, key_fp, fb_fp)
         if self._llm is None or self._llm_cache_key != cache_key:
             self._llm = create_chat_llm(
                 model_name=self.model_name,
@@ -98,12 +99,19 @@ Routing rules:
             "Select the single most appropriate agent and explain briefly."
         )
         messages = [
-            SystemMessage(content=self.system_prompt),
-            HumanMessage(content=user_message),
+            ChatMessage(role="system", content=self.system_prompt),
+            ChatMessage(role="user", content=user_message),
         ]
 
         try:
-            response = await self.llm.ainvoke(messages)
+            response = await self.llm.generate(
+                LLMRequest(
+                    messages=messages,
+                    temperature=0.0,
+                    max_tokens=256,
+                    response_format_json=True,
+                )
+            )
             raw_text = extract_response_text(response)
             result = extract_json_object(raw_text)
 
@@ -119,14 +127,15 @@ Routing rules:
                 "confidence": confidence,
                 "reasoning": reasoning,
             }
-        except LLMError as e:
-            logger.warning("Supervisor classification fallback (%s): %s", e.code, e.message)
+        except (LLMError, ProviderError) as e:
+            classified = classify_llm_error(e)
+            logger.warning("Supervisor classification fallback (%s): %s", classified.code, classified.message)
             result_dict: dict[str, Any] = {
                 "agent": "general",
                 "confidence": 0.5,
-                "reasoning": f"Defaulted to general agent ({e.message})",
+                "reasoning": f"Defaulted to general agent ({classified.message})",
             }
-            if e.code == "missing_api_key":
+            if classified.code == "missing_api_key":
                 result_dict["error_code"] = "missing_api_key"
             return result_dict
         except Exception as e:

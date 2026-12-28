@@ -1,12 +1,98 @@
 "use client";
 
-import { useState } from "react";
-import { Scale, Loader2, AlertCircle, RotateCcw, Award } from "lucide-react";
+import { useEffect, useState } from "react";
+import {
+  Scale,
+  Loader2,
+  AlertCircle,
+  RotateCcw,
+  Award,
+  Share2,
+  Download,
+} from "lucide-react";
 import { Header } from "@/components/header";
 import { Footer } from "@/components/footer";
 import { api, type ComparisonReport, type TestCase } from "@/lib/api";
+import {
+  consumeHandoff,
+  decodeShareState,
+  encodeShareState,
+} from "@/lib/workspace-handoff";
+import { downloadTextFile } from "@/lib/export-utils";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
+
+const VALID_RUBRICS = new Set([
+  "general",
+  "coding",
+  "creative",
+  "analyst",
+  "agent_system",
+  "tool_use",
+  "rag",
+]);
+
+function formatCompareError(err: unknown, fallback: string): string {
+  if (err && typeof err === "object" && "retryAfterSeconds" in err) {
+    const secs = (err as { retryAfterSeconds?: unknown }).retryAfterSeconds;
+    if (typeof secs === "number" && Number.isFinite(secs) && secs >= 0) {
+      return secs > 0
+        ? `Rate limit reached. Try again in ${Math.ceil(secs)}s.`
+        : "Rate limit reached. Please try again in a moment.";
+    }
+  }
+  return err instanceof Error ? err.message : fallback;
+}
+
+function formatComparisonMarkdown(
+  report: ComparisonReport,
+  promptA: string,
+  promptB: string
+): string {
+  const lines: string[] = [
+    "# Prompt Master Comparison Report",
+    "",
+    `- **Objective:** ${report.objective}`,
+    `- **Rubric:** ${report.rubric_id} v${report.rubric_version}`,
+    `- **Mode:** ${report.comparison_mode}`,
+  ];
+  if (report.recommended_label) {
+    lines.push(`- **Winner:** ${report.recommended_label}`);
+  }
+  lines.push("", "## Recommendation", "", report.recommendation_reason, "");
+  lines.push("## Candidates", "");
+  for (const c of report.candidates) {
+    lines.push(`### ${c.label}`);
+    lines.push("");
+    lines.push(`- **Structural score:** ${c.structural_score}/100`);
+    if (typeof c.model_score === "number") {
+      lines.push(`- **Model score:** ${c.model_score}/100`);
+    }
+    lines.push(`- **Issues:** ${c.issue_count}`);
+    lines.push(`- **Recommendations:** ${c.recommendation_count}`);
+    lines.push(`- **Estimated tokens:** ${c.estimated_tokens}`);
+    if (typeof c.pass_rate === "number") {
+      lines.push(`- **Pass rate:** ${(c.pass_rate * 100).toFixed(1)}%`);
+    }
+    if (c.strengths.length > 0) {
+      lines.push(`- **Strengths:** ${c.strengths.join(", ")}`);
+    }
+    if (c.weaknesses.length > 0) {
+      lines.push(`- **Weaknesses:** ${c.weaknesses.join("; ")}`);
+    }
+    lines.push("");
+  }
+  lines.push("## Prompt Texts", "", "### Candidate A", "", "```text", promptA, "```", "");
+  lines.push("### Candidate B", "", "```text", promptB, "```", "");
+  if (report.limitations.length > 0) {
+    lines.push("## Limitations", "");
+    for (const lim of report.limitations) {
+      lines.push(`- ${lim}`);
+    }
+    lines.push("");
+  }
+  return lines.join("\n");
+}
 
 const SAMPLE_COMPARE = {
   objective: "Classify customer support messages into JSON triage output",
@@ -50,6 +136,92 @@ export default function ComparePage() {
   const [errorField, setErrorField] = useState<"fields" | "tests" | null>(null);
   const [isRunning, setIsRunning] = useState(false);
   const [report, setReport] = useState<ComparisonReport | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      const fromHash = decodeShareState(window.location.hash);
+      const source = fromHash ?? consumeHandoff("compare");
+      if (!source) return;
+      if (source.objective) setObjective(source.objective);
+      if (source.rubricId && VALID_RUBRICS.has(source.rubricId)) {
+        setRubricId(source.rubricId);
+      }
+      const nextA = source.candidateA ?? source.prompt;
+      if (nextA) setPromptA(nextA);
+      if (source.candidateB) setPromptB(source.candidateB);
+      if (fromHash) {
+        toast.info("Loaded shared comparison from link.");
+      } else {
+        toast.info("Loaded candidates into Compare.");
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleShare = async () => {
+    if (!objective.trim() && !promptA.trim() && !promptB.trim()) {
+      toast.error("Add a prompt or objective before sharing.");
+      return;
+    }
+    const hash = encodeShareState({
+      objective: objective.trim() || undefined,
+      rubricId,
+      candidateA: promptA || undefined,
+      candidateB: promptB || undefined,
+      source: "compare",
+    });
+    if (!hash) {
+      toast.error("This comparison is too large for a shareable link.");
+      return;
+    }
+    const shareUrl = `${window.location.origin}${window.location.pathname}${window.location.search}${hash}`;
+    try {
+      window.history.replaceState(null, "", hash);
+    } catch {
+      // ignore history update failure
+    }
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      toast.success("Share link copied!");
+    } catch {
+      toast.error("Could not copy share link. Copy it from the address bar.");
+    }
+  };
+
+  const handleExportJson = () => {
+    if (!report) return;
+    const payload = JSON.stringify(
+      {
+        exported_at: new Date().toISOString(),
+        candidate_a: promptA,
+        candidate_b: promptB,
+        report,
+      },
+      null,
+      2
+    );
+    const ok = downloadTextFile(
+      "prompt-comparison.json",
+      `${payload}\n`,
+      "application/json;charset=utf-8"
+    );
+    if (ok) toast.success("JSON report downloaded.");
+  };
+
+  const handleExportMd = () => {
+    if (!report) return;
+    const md = formatComparisonMarkdown(report, promptA, promptB);
+    const ok = downloadTextFile(
+      "prompt-comparison.md",
+      md,
+      "text/markdown;charset=utf-8"
+    );
+    if (ok) toast.success("Markdown report downloaded.");
+  };
 
   const loadExample = () => {
     setObjective(SAMPLE_COMPARE.objective);
@@ -116,7 +288,7 @@ export default function ComparePage() {
       });
       setReport(res);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Comparison failed");
+      toast.error(formatCompareError(err, "Comparison failed."));
     } finally {
       setIsRunning(false);
     }
@@ -147,6 +319,14 @@ export default function ComparePage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={handleShare}
+                className="slush-ghost min-h-[44px] px-5 rounded-full bg-[#ffffff] text-[#000000] border border-black text-sm font-medium inline-flex items-center justify-center gap-2 hover:bg-[#e9e9e9] transition-colors cursor-pointer"
+              >
+                <Share2 className="h-4 w-4" aria-hidden="true" />
+                Share
+              </button>
               <button
                 type="button"
                 onClick={loadExample}
@@ -409,19 +589,39 @@ export default function ComparePage() {
                 <>
                   {/* Summary & Honest Limitations */}
                   <div className="slush-card bg-[#ffffff] border border-black rounded-[24px] p-5 sm:p-6 space-y-4">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="slush-badge inline-flex items-center px-3 py-0.5 rounded-full border border-black bg-[#e9e9e9] text-[#000000] text-xs font-mono font-bold">
-                        mode: {report.comparison_mode}
-                      </span>
-                      <span className="slush-badge inline-flex items-center px-3 py-0.5 rounded-full border border-black bg-[#ffffff] text-[#000000] text-xs font-mono font-bold">
-                        rubric: {report.rubric_id} v{report.rubric_version}
-                      </span>
-                      {report.recommended_label && (
-                        <span className="slush-badge inline-flex items-center gap-1.5 px-3 py-0.5 rounded-full border border-black bg-[#ffd731] text-[#000000] text-xs font-bold">
-                          <Award className="h-3.5 w-3.5" aria-hidden="true" />
-                          Winner: {report.recommended_label}
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="slush-badge inline-flex items-center px-3 py-0.5 rounded-full border border-black bg-[#e9e9e9] text-[#000000] text-xs font-mono font-bold">
+                          mode: {report.comparison_mode}
                         </span>
-                      )}
+                        <span className="slush-badge inline-flex items-center px-3 py-0.5 rounded-full border border-black bg-[#ffffff] text-[#000000] text-xs font-mono font-bold">
+                          rubric: {report.rubric_id} v{report.rubric_version}
+                        </span>
+                        {report.recommended_label && (
+                          <span className="slush-badge inline-flex items-center gap-1.5 px-3 py-0.5 rounded-full border border-black bg-[#ffd731] text-[#000000] text-xs font-bold">
+                            <Award className="h-3.5 w-3.5" aria-hidden="true" />
+                            Winner: {report.recommended_label}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleExportMd}
+                          className="slush-ghost min-h-[44px] px-4 rounded-full bg-[#ffffff] text-[#000000] border border-black text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#e9e9e9] cursor-pointer"
+                        >
+                          <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>Download .md</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleExportJson}
+                          className="slush-ghost min-h-[44px] px-4 rounded-full bg-[#ffffff] text-[#000000] border border-black text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#e9e9e9] cursor-pointer"
+                        >
+                          <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>Download .json</span>
+                        </button>
+                      </div>
                     </div>
 
                     <p className="text-base text-[#000000] leading-relaxed">

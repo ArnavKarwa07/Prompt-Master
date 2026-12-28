@@ -31,10 +31,9 @@ async def lifespan(app: FastAPI):
     """Application lifespan handler for startup/shutdown events."""
     cfg = get_settings()
     logger.info(
-        "Prompt Master API starting - %d agents loaded (llm=%s, groq=%s, supabase=%s, clerk=%s, embeddings=%s)",
+        "Prompt Master API starting - %d agents loaded (llm=%s, supabase=%s, clerk=%s, embeddings=%s)",
         len(AGENT_REGISTRY),
         cfg.is_llm_configured,
-        cfg.is_groq_configured,
         cfg.is_supabase_configured,
         cfg.is_clerk_configured,
         cfg.is_embedding_configured,
@@ -149,7 +148,6 @@ async def health_check():
         agents_available=list(AGENT_REGISTRY.keys()),
         services={
             "llm_configured": cfg.is_llm_configured,
-            "groq_configured": cfg.is_groq_configured,
             "supabase_configured": cfg.is_supabase_configured,
             "clerk_configured": cfg.is_clerk_configured,
             "embeddings_configured": cfg.is_embedding_configured,

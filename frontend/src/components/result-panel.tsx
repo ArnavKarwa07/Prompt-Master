@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useRef } from "react";
+import { useRouter } from "next/navigation";
 import {
   Copy,
   Check,
@@ -8,11 +9,16 @@ import {
   ChevronUp,
   AlertTriangle,
   FileText,
+  Download,
+  Scale,
+  ArrowUpRight,
 } from "lucide-react";
 import { Progress } from "@/components/ui/progress";
 import { cn } from "@/lib/utils";
 import type { OptimizeResponse } from "@/lib/api";
 import { middleTruncateFilename } from "@/lib/format";
+import { setHandoff } from "@/lib/workspace-handoff";
+import { downloadTextFile, formatPromptAsMarkdown } from "@/lib/export-utils";
 import { toast } from "sonner";
 
 interface ResultPanelProps {
@@ -42,6 +48,7 @@ function formatRetrievalMode(mode?: string | null): string | null {
 }
 
 export function ResultPanel({ result, className }: ResultPanelProps) {
+  const router = useRouter();
   const [copiedOriginal, setCopiedOriginal] = useState(false);
   const [copiedOptimized, setCopiedOptimized] = useState(false);
   const [showFeedback, setShowFeedback] = useState(true);
@@ -127,6 +134,48 @@ export function ResultPanel({ result, className }: ResultPanelProps) {
 
   const isCurrentCopied =
     activeView === "optimized" ? copiedOptimized : copiedOriginal;
+
+  const handleSendToCompare = () => {
+    setHandoff("compare", {
+      candidateA: result.original_prompt,
+      candidateB: result.optimized_prompt,
+      objective: result.goal,
+      rubricId: result.agent,
+      source: "history",
+    });
+    router.push("/compare");
+  };
+
+  const handleOpenInWorkbench = () => {
+    setHandoff("workbench", {
+      prompt:
+        activeView === "optimized"
+          ? result.optimized_prompt
+          : result.original_prompt,
+      objective: result.goal,
+      rubricId: result.agent,
+      source: "history",
+    });
+    router.push("/#workbench");
+  };
+
+  const handleDownloadMarkdown = () => {
+    const md = formatPromptAsMarkdown({
+      title: "Prompt Master Optimization",
+      prompt: result.original_prompt,
+      optimizedPrompt: result.optimized_prompt,
+      objective: result.goal,
+      taskType: result.agent,
+      score: result.score,
+      notes: result.feedback ? [result.feedback] : undefined,
+    });
+    const ok = downloadTextFile(
+      "prompt-optimization.md",
+      md,
+      "text/markdown;charset=utf-8"
+    );
+    if (ok) toast.success("Markdown downloaded.");
+  };
 
   return (
     <div className={cn("space-y-4", className)}>
@@ -262,6 +311,32 @@ export function ResultPanel({ result, className }: ResultPanelProps) {
               ? result.optimized_prompt
               : result.original_prompt}
           </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={handleSendToCompare}
+            className="slush-ghost min-h-[44px] inline-flex items-center gap-1.5 rounded-full border border-black bg-white px-4 text-xs font-semibold text-black hover:bg-[#e9e9e9] transition-colors cursor-pointer"
+          >
+            <Scale className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>Send to Compare</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleOpenInWorkbench}
+            className="slush-ghost min-h-[44px] inline-flex items-center gap-1.5 rounded-full border border-black bg-white px-4 text-xs font-semibold text-black hover:bg-[#e9e9e9] transition-colors cursor-pointer"
+          >
+            <ArrowUpRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>Open in Workbench</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleDownloadMarkdown}
+            className="slush-ghost min-h-[44px] inline-flex items-center gap-1.5 rounded-full border border-black bg-white px-4 text-xs font-semibold text-black hover:bg-[#e9e9e9] transition-colors cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>Download .md</span>
+          </button>
         </div>
       </div>
 

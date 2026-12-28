@@ -5,9 +5,11 @@ Works with OpenAI, Groq, OpenRouter, Together, Ollama (/v1), vLLM, LiteLLM,
 and any other endpoint implementing POST /chat/completions.
 """
 import asyncio
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import logging
 import time
-from typing import Any
+from typing import Any, Optional
 
 import httpx
 
@@ -15,6 +17,28 @@ from promptmaster.core.config import ProviderConfig
 from promptmaster.providers.base import LLMProvider, LLMRequest, LLMResponse, ProviderError
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_retry_after(header_value: Optional[str]) -> Optional[float]:
+    """Parse an HTTP Retry-After header (seconds or HTTP-date) into non-negative seconds."""
+    if not header_value:
+        return None
+    raw = header_value.strip()
+    if not raw:
+        return None
+    try:
+        seconds = float(raw)
+        return max(0.0, seconds)
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, delta)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 class OpenAICompatibleProvider(LLMProvider):
@@ -98,13 +122,16 @@ class OpenAICompatibleProvider(LLMProvider):
                 latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
 
                 if resp.status_code == 429:
+                    retry_after = _parse_retry_after(resp.headers.get("retry-after"))
                     last_error = ProviderError(
                         code="rate_limit",
                         message=f"Provider '{self.provider_name}' rate-limited the request (HTTP 429).",
                         status_code=429,
+                        retry_after_seconds=retry_after,
                     )
                     if attempt < max_attempts - 1:
-                        await asyncio.sleep(1.0 * (2**attempt))
+                        delay = retry_after if (retry_after is not None and retry_after <= 5.0) else (1.0 * (2**attempt))
+                        await asyncio.sleep(delay)
                         attempt += 1
                         continue
                     raise last_error
@@ -125,10 +152,16 @@ class OpenAICompatibleProvider(LLMProvider):
                     continue
 
                 if resp.status_code >= 500:
+                    retry_after = (
+                        _parse_retry_after(resp.headers.get("retry-after"))
+                        if resp.status_code == 503
+                        else None
+                    )
                     last_error = ProviderError(
                         code="upstream_error",
                         message=f"Provider '{self.provider_name}' returned HTTP {resp.status_code}.",
                         status_code=502,
+                        retry_after_seconds=retry_after,
                     )
                     if attempt < max_attempts - 1:
                         await asyncio.sleep(0.5 * (2**attempt))
@@ -145,8 +178,15 @@ class OpenAICompatibleProvider(LLMProvider):
                             safe_detail = msg[:240]
                     except Exception:
                         pass
+                    lower_detail = safe_detail.lower()
+                    error_code = (
+                        "model_unavailable"
+                        if resp.status_code == 404
+                        or ("model" in lower_detail and ("not found" in lower_detail or "decommissioned" in lower_detail))
+                        else "bad_request"
+                    )
                     raise ProviderError(
-                        code="bad_request",
+                        code=error_code,
                         message=f"Provider '{self.provider_name}' rejected the request: {safe_detail}",
                         status_code=502,
                     )

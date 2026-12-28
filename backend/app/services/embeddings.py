@@ -30,16 +30,17 @@ class EmbeddingService:
         timeout: Optional[float] = None,
     ):
         self.settings = get_settings()
+        self._explicit_api_key = api_key is not None
         self.api_key = api_key if api_key is not None else self.settings.resolved_embedding_api_key
-        self.base_url = (base_url or self.settings.embedding_base_url).rstrip("/")
-        self.model = model or self.settings.embedding_model
+        self.base_url = (base_url or self.settings.resolved_embedding_base_url).rstrip("/")
+        self.model = model or self.settings.resolved_embedding_model
         self.dimension = dimension or self.settings.embedding_dimension
         self.timeout = timeout or self.settings.embedding_timeout_seconds
 
     @property
     def is_available(self) -> bool:
         """True when an embedding provider is enabled and an API key is present."""
-        if self.settings.embedding_provider == "none":
+        if not self._explicit_api_key and self.settings.embedding_provider == "none":
             return False
         return bool(self.api_key)
 
@@ -67,8 +68,8 @@ class EmbeddingService:
                     "model": self.model,
                     "input": batch,
                 }
-                # Pass dimensions parameter for OpenAI v3 embedding models
-                if self.model.startswith("text-embedding-3"):
+                # Pass dimensions parameter for OpenAI v3 and Gemini MRL embedding models
+                if self.model.startswith("text-embedding-3") or self.model.startswith("gemini-embedding"):
                     payload["dimensions"] = self.dimension
 
                 try:

@@ -7,8 +7,6 @@ import uuid
 from fastapi.testclient import TestClient
 import httpx
 import pytest
-from langchain_groq import ChatGroq
-from langchain_openai import ChatOpenAI
 
 from app.core.auth import ClerkUser, clerk_user_id_to_uuid, get_current_user
 from app.core.config import Settings, get_settings
@@ -33,6 +31,7 @@ _PROVIDER_ENV_VARS = (
     "LLM_API_KEY",
     "LLM_BASE_URL",
     "LLM_MODEL",
+    "LLM_FALLBACK_PROVIDERS",
     "LLM_TIMEOUT_SECONDS",
     "LLM_MAX_RETRIES",
     "EVAL_LLM_PROVIDER",
@@ -199,32 +198,34 @@ def test_eval_and_test_llm_overrides(monkeypatch):
 def test_legacy_create_chat_llm_supports_gemini_without_groq_key(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
     settings = get_settings()
-    assert settings.is_groq_configured is False
     assert settings.is_llm_configured is True
 
     # Simulate BaseAgent/Supervisor passing default Groq model names
     llm = create_chat_llm(model_name=settings.primary_model, temperature=0.2)
-    assert isinstance(llm, ChatOpenAI)
+    assert isinstance(llm, OpenAICompatibleProvider)
+    assert llm.provider_name == "gemini"
     assert llm.model_name == "gemini-3.5-flash-lite"
-    assert llm.openai_api_base == "https://generativelanguage.googleapis.com/v1beta/openai"
+    assert llm.config.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
 
     supervisor_llm = create_chat_llm(model_name=settings.secondary_model, temperature=0.0, max_tokens=256)
-    assert isinstance(supervisor_llm, ChatOpenAI)
+    assert isinstance(supervisor_llm, OpenAICompatibleProvider)
     assert supervisor_llm.model_name == "gemini-3.5-flash-lite"
 
 
 def test_legacy_create_chat_llm_supports_ollama_zero_key(monkeypatch):
     monkeypatch.setenv("LLM_PROVIDER", "ollama")
     llm = create_chat_llm(temperature=0.0)
-    assert isinstance(llm, ChatOpenAI)
+    assert isinstance(llm, OpenAICompatibleProvider)
+    assert llm.provider_name == "ollama"
     assert llm.model_name == "llama3.1"
-    assert llm.openai_api_base == "http://localhost:11434/v1"
+    assert llm.config.base_url == "http://localhost:11434/v1"
 
 
 def test_legacy_create_chat_llm_preserves_groq_client(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "fake-groq-key")
     llm = create_chat_llm(temperature=0.3)
-    assert isinstance(llm, ChatGroq)
+    assert isinstance(llm, OpenAICompatibleProvider)
+    assert llm.provider_name == "groq"
     assert llm.model_name == "openai/gpt-oss-120b"
 
 
@@ -299,7 +300,7 @@ def test_health_exposes_llm_configured(monkeypatch):
         assert resp.status_code == 200
         services = resp.json()["services"]
         assert services["llm_configured"] is True
-        assert services["groq_configured"] is False
+        assert "groq_configured" not in services
 
 
 def test_analyze_only_returns_503_when_unconfigured():
@@ -415,7 +416,8 @@ def test_agent_llm_cache_invalidates_on_env_rotation(monkeypatch):
     get_settings.cache_clear()
     agent = get_agent("general")
     first_llm = agent.llm
-    assert isinstance(first_llm, ChatOpenAI)
+    assert isinstance(first_llm, OpenAICompatibleProvider)
+    assert first_llm.provider_name == "gemini"
     assert first_llm.model_name == "gemini-3.5-flash-lite"
 
     # Rotate provider/key without recreating agent instance
@@ -423,7 +425,8 @@ def test_agent_llm_cache_invalidates_on_env_rotation(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "fake-groq-key-two")
     get_settings.cache_clear()
     second_llm = agent.llm
-    assert isinstance(second_llm, ChatGroq)
+    assert isinstance(second_llm, OpenAICompatibleProvider)
+    assert second_llm.provider_name == "groq"
     assert second_llm is not first_llm
 
 

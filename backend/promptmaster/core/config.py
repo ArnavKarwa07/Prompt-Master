@@ -146,6 +146,7 @@ class ToolkitSettings(BaseModel):
     llm: ProviderConfig
     eval_llm: ProviderConfig
     test_llm: ProviderConfig
+    fallback_llms: list[ProviderConfig] = Field(default_factory=list)
     mcp_auth_token: Optional[str] = None
     max_input_chars: int = 50_000
 
@@ -246,6 +247,62 @@ def resolve_provider_config(
 _resolve_provider_config = resolve_provider_config
 
 
+def resolve_fallback_providers(
+    primary: Optional[ProviderConfig] = None,
+    env: Optional[Mapping[str, Optional[str]]] = None,
+) -> list[ProviderConfig]:
+    """Resolve ordered fallback ProviderConfigs from LLM_FALLBACK_PROVIDERS.
+
+    Accepts a comma-separated list of provider names (e.g. ``openrouter,cerebras,mistral``).
+    Only includes providers with valid credentials (or zero-key ``ollama``), and skips
+    duplicates of the primary ``(provider, base_url, model)``.
+    """
+    getenv = env.get if env is not None else os.getenv
+    raw_list = _clean(getenv("LLM_FALLBACK_PROVIDERS"))
+    if not raw_list:
+        return []
+
+    base_primary = primary if primary is not None else resolve_provider_config("LLM", env=env)
+    timeout_seconds = _parse_positive_float(_clean(getenv("LLM_TIMEOUT_SECONDS")), base_primary.timeout_seconds)
+    max_retries = _parse_bounded_int(_clean(getenv("LLM_MAX_RETRIES")), base_primary.max_retries, min_value=0, max_value=5)
+
+    seen: set[tuple[str, Optional[str], Optional[str]]] = set()
+    if base_primary.is_configured:
+        seen.add((base_primary.provider, base_primary.base_url, base_primary.model))
+
+    fallbacks: list[ProviderConfig] = []
+    for item in raw_list.split(","):
+        name = item.strip().lower()
+        if not name or name not in DEFAULT_BASE_URLS:
+            continue
+
+        key_env = _EXPLICIT_PROVIDER_KEY_ENVS.get(name)
+        api_key = _clean(getenv(key_env)) if key_env else None
+        base_url = DEFAULT_BASE_URLS[name].rstrip("/")
+        model = DEFAULT_MODELS.get(name)
+        if name == "groq":
+            model = _clean(getenv("PRIMARY_MODEL")) or model
+
+        cfg = ProviderConfig(
+            provider=name,
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            timeout_seconds=timeout_seconds,
+            max_retries=max_retries,
+        )
+        if not cfg.is_configured:
+            continue
+
+        identity = (cfg.provider, cfg.base_url, cfg.model)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        fallbacks.append(cfg)
+
+    return fallbacks
+
+
 def load_env_file(path: Optional[Path | str] = None) -> bool:
     """Best-effort ``.env`` loader for standalone CLI/MCP entry points.
 
@@ -281,10 +338,12 @@ def load_toolkit_settings(
 ) -> ToolkitSettings:
     """Load current toolkit settings from process environment or custom mapping."""
     getenv = env.get if env is not None else os.getenv
+    primary_llm = resolve_provider_config("LLM", env=env)
     return ToolkitSettings(
-        llm=resolve_provider_config("LLM", env=env),
+        llm=primary_llm,
         eval_llm=resolve_provider_config("EVAL_LLM", env=env),
         test_llm=resolve_provider_config("TEST_LLM", env=env),
+        fallback_llms=resolve_fallback_providers(primary=primary_llm, env=env),
         mcp_auth_token=_clean(getenv("MCP_AUTH_TOKEN")),
         max_input_chars=_parse_bounded_int(_clean(getenv("PM_MAX_INPUT_CHARS")), 50_000, min_value=1),
     )

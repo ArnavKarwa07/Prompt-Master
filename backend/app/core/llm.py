@@ -1,17 +1,16 @@
 """
 Centralized LLM Utilities
-Handles model construction, safe error classification, JSON extraction,
-and delimiter hardening against prompt injection.
+Handles provider resolution via ``promptmaster.providers``, safe error classification,
+JSON extraction, and delimiter hardening against prompt injection.
 """
 import json
 import logging
 import re
 from typing import Any, Optional
 
-from langchain_groq import ChatGroq
-from langchain_openai import ChatOpenAI
-
 from app.core.config import get_settings
+from promptmaster.providers.base import LLMProvider, ProviderError
+from promptmaster.providers.registry import get_provider
 
 logger = logging.getLogger(__name__)
 
@@ -19,27 +18,36 @@ logger = logging.getLogger(__name__)
 class LLMError(Exception):
     """Structured error raised for LLM configuration or invocation failures."""
 
-    def __init__(self, code: str, message: str, status_code: int = 502):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        status_code: int = 502,
+        retry_after_seconds: Optional[float] = None,
+    ):
         super().__init__(message)
         self.code = code
         self.message = message
         self.status_code = status_code
+        self.retry_after_seconds = retry_after_seconds
 
 
 def create_chat_llm(
     model_name: Optional[str] = None,
     temperature: float = 0.3,
     max_tokens: Optional[int] = None,
-) -> ChatGroq | ChatOpenAI:
-    """Create a configured chat LLM client for Groq or any OpenAI-compatible provider.
+) -> LLMProvider:
+    """Create a configured ``LLMProvider`` backed by ``promptmaster.providers``.
 
-    Resolves provider settings via ``Settings.resolve_llm_config()`` so Gemini,
-    OpenRouter, Cerebras, Mistral, NVIDIA, Ollama, and legacy Groq all work
-    through ``/api/v1/prompts/optimize`` without requiring ``GROQ_API_KEY``.
+    Supports any OpenAI-compatible provider (Gemini, OpenRouter, Groq, Cerebras,
+    Mistral, NVIDIA, Ollama, OpenAI) plus automatic failover when
+    ``LLM_FALLBACK_PROVIDERS`` is configured.
     """
     settings = get_settings()
-    cfg = settings.resolve_llm_config()
-    if not cfg.is_configured:
+    ts = settings.resolve_toolkit_settings()
+    cfg = ts.llm
+    has_configured_fallback = any(fb.is_configured for fb in ts.fallback_llms)
+    if not cfg.is_configured and not has_configured_fallback:
         raise LLMError(
             code="missing_api_key",
             message=(
@@ -48,43 +56,51 @@ def create_chat_llm(
             status_code=503,
         )
 
-    if cfg.provider == "groq":
-        kwargs: dict[str, Any] = {
-            "api_key": cfg.api_key,
-            "model": model_name or cfg.model or settings.primary_model,
-            "temperature": temperature,
-            "timeout": settings.llm_timeout_seconds,
-            "max_retries": settings.llm_max_retries,
-        }
-        if max_tokens is not None:
-            kwargs["max_tokens"] = max_tokens
-        return ChatGroq(**kwargs)
-
     # Ignore Groq-specific default model names passed by BaseAgent/Supervisor
     # when running against non-Groq providers (e.g. Gemini, OpenRouter, Ollama).
     groq_defaults = (settings.primary_model, settings.secondary_model)
-    resolved_model = (
-        model_name
-        if model_name and model_name not in groq_defaults
-        else cfg.model
+    if cfg.provider == "groq":
+        resolved_model = model_name or cfg.model or settings.primary_model
+    else:
+        resolved_model = (
+            model_name
+            if model_name and model_name not in groq_defaults
+            else cfg.model
+        )
+
+    if cfg.is_configured and resolved_model:
+        cfg = cfg.model_copy(update={"model": resolved_model})
+
+    # Keep temperature/max_tokens accepted for call-site compatibility;
+    # callers pass per-request values via LLMRequest.
+    _ = (temperature, max_tokens)
+
+    return get_provider(
+        purpose="default",
+        config_override=cfg,
+        fallback_configs=ts.fallback_llms,
     )
-    openai_kwargs: dict[str, Any] = {
-        "api_key": cfg.api_key or "ollama",
-        "base_url": cfg.base_url,
-        "model": resolved_model,
-        "temperature": temperature,
-        "timeout": settings.llm_timeout_seconds,
-        "max_retries": settings.llm_max_retries,
-    }
-    if max_tokens is not None:
-        openai_kwargs["max_tokens"] = max_tokens
-    return ChatOpenAI(**openai_kwargs)
 
 
 def classify_llm_error(exc: Exception) -> LLMError:
     """Map raw provider exceptions into safe, actionable LLMError instances."""
     if isinstance(exc, LLMError):
         return exc
+
+    if isinstance(exc, ProviderError):
+        if exc.code == "provider_not_configured":
+            return LLMError(
+                code="missing_api_key",
+                message=exc.message,
+                status_code=503,
+                retry_after_seconds=exc.retry_after_seconds,
+            )
+        return LLMError(
+            code=exc.code,
+            message=exc.message,
+            status_code=exc.status_code,
+            retry_after_seconds=exc.retry_after_seconds,
+        )
 
     msg = str(exc)
     lower = msg.lower()
@@ -124,7 +140,7 @@ def classify_llm_error(exc: Exception) -> LLMError:
 
 
 def extract_response_text(response: Any) -> str:
-    """Safely extract text content from a LangChain AIMessage or similar object."""
+    """Safely extract text content from an LLMResponse or similar object."""
     content = getattr(response, "content", response)
     if isinstance(content, str):
         return content

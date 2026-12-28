@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   Check,
   Copy,
@@ -13,6 +14,15 @@ import {
   ArrowRight,
   Sparkles,
   CheckCircle2,
+  Share2,
+  History,
+  Trash2,
+  Scale,
+  Hammer,
+  Download,
+  Terminal,
+  FileCode2,
+  Braces,
 } from "lucide-react";
 import {
   api,
@@ -21,6 +31,26 @@ import {
   type LintReport,
   type ToolkitStatus,
 } from "@/lib/api";
+import { lintPromptLocal } from "@/lib/local-linter";
+import {
+  clearGuestHistory,
+  consumeHandoff,
+  decodeShareState,
+  encodeShareState,
+  loadGuestHistory,
+  saveGuestHistoryItem,
+  setHandoff,
+  type GuestHistoryItem,
+} from "@/lib/workspace-handoff";
+import {
+  buildCliCommand,
+  buildMcpPayload,
+  buildSkillStub,
+  downloadTextFile,
+  formatPromptAsJson,
+  formatPromptAsMarkdown,
+} from "@/lib/export-utils";
+import { computeLineDiff } from "@/lib/diff-utils";
 import { CheckSticker, CoinSticker } from "@/components/slush-graphics";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
@@ -34,6 +64,31 @@ const RUBRICS = [
   { id: "tool_use", label: "Tool Description" },
   { id: "rag", label: "RAG Grounding" },
 ];
+
+const RUBRIC_IDS = new Set(RUBRICS.map((r) => r.id));
+
+function formatFriendlyError(err: unknown, fallback: string): string {
+  if (err && typeof err === "object" && "retryAfterSeconds" in err) {
+    const secs = (err as { retryAfterSeconds?: unknown }).retryAfterSeconds;
+    if (typeof secs === "number" && Number.isFinite(secs) && secs >= 0) {
+      return secs > 0
+        ? `Rate limit reached. Try again in ${Math.ceil(secs)}s.`
+        : "Rate limit reached. Please try again in a moment.";
+    }
+  }
+  return err instanceof Error ? err.message : fallback;
+}
+
+function formatHistoryTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
 
 const SAMPLE_PROMPT = `Extract the vendor name, invoice date, and total amount from the text below and return JSON.
 
@@ -75,6 +130,7 @@ function SeverityTag({
 }
 
 export function ToolkitWorkbench() {
+  const router = useRouter();
   const [prompt, setPrompt] = useState("");
   const [objective, setObjective] = useState("");
   const [rubricId, setRubricId] = useState("general");
@@ -82,12 +138,16 @@ export function ToolkitWorkbench() {
   const [activeAction, setActiveAction] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<InspectorTab>("findings");
   const [lintReport, setLintReport] = useState<LintReport | null>(null);
+  const [lintSource, setLintSource] = useState<"local" | "server" | null>(null);
   const [evalResult, setEvalResult] = useState<EvaluationResult | null>(null);
   const [improveResult, setImproveResult] =
     useState<ImprovePromptResult | null>(null);
   const [toolkitStatus, setToolkitStatus] = useState<ToolkitStatus | null>(null);
   const [showDiff, setShowDiff] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [guestHistory, setGuestHistory] = useState<GuestHistoryItem[]>([]);
+  const [showHistory, setShowHistory] = useState(false);
+  const [showExports, setShowExports] = useState(false);
   const reqIdRef = useRef(0);
   const tabRefs = useRef<Partial<Record<InspectorTab, HTMLButtonElement | null>>>(
     {}
@@ -118,6 +178,42 @@ export function ToolkitWorkbench() {
 
   useEffect(() => {
     let active = true;
+
+    queueMicrotask(() => {
+      if (!active) return;
+      setGuestHistory(loadGuestHistory());
+
+      const fromHash = decodeShareState(window.location.hash);
+      const incoming = fromHash ?? consumeHandoff("workbench");
+      if (!incoming) return;
+
+      const nextPrompt = incoming.prompt ?? "";
+      const nextObjective = incoming.objective ?? "";
+      const nextRubric =
+        incoming.rubricId && RUBRIC_IDS.has(incoming.rubricId)
+          ? incoming.rubricId
+          : "general";
+
+      if (nextPrompt) setPrompt(nextPrompt);
+      if (nextObjective) setObjective(nextObjective);
+      if (incoming.rubricId && RUBRIC_IDS.has(incoming.rubricId)) {
+        setRubricId(nextRubric);
+      }
+      if (nextPrompt.trim()) {
+        const localReport = lintPromptLocal({
+          prompt: nextPrompt,
+          objective: nextObjective.trim() || undefined,
+          task_type: nextRubric,
+        });
+        setLintReport(localReport);
+        setLintSource("local");
+        setActiveTab("findings");
+      }
+      if (fromHash) {
+        toast.info("Loaded shared prompt from link.");
+      }
+    });
+
     api
       .getToolkitStatus()
       .then((data) => {
@@ -142,28 +238,32 @@ export function ToolkitWorkbench() {
     return true;
   };
 
-  const runLint = async () => {
+  const runLint = () => {
     if (!ensurePrompt()) return;
-    const reqId = ++reqIdRef.current;
-    setActiveAction("lint");
-    try {
-      const report = await api.lintPrompt({
+    const report = lintPromptLocal({
+      prompt,
+      objective: objective.trim() || undefined,
+      task_type: rubricId,
+    });
+    setLintReport(report);
+    setLintSource("local");
+    setActiveTab("findings");
+    setGuestHistory(
+      saveGuestHistoryItem({
         prompt,
         objective: objective.trim() || undefined,
-        task_type: rubricId,
-      });
-      if (reqId !== reqIdRef.current) return;
-      setLintReport(report);
-      setActiveTab("findings");
-    } catch (err) {
-      if (reqId !== reqIdRef.current) return;
-      toast.error(
-        err instanceof Error ? err.message : "Could not run prompt lint."
-      );
-    } finally {
-      if (reqId === reqIdRef.current) {
-        setActiveAction(null);
-      }
+        score: report.structural_score,
+        mode: "lint",
+      })
+    );
+  };
+
+  const handleEditorKeyDown = (
+    e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>
+  ) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      runLint();
     }
   };
 
@@ -181,14 +281,23 @@ export function ToolkitWorkbench() {
       if (reqId !== reqIdRef.current) return;
       setEvalResult(res);
       setLintReport(res.lint_report);
+      setLintSource("server");
       setActiveTab("evaluation");
+      setGuestHistory(
+        saveGuestHistoryItem({
+          prompt,
+          objective: objective.trim() || undefined,
+          score: res.model_score ?? res.structural_score,
+          mode: "evaluate",
+        })
+      );
       if (res.warning) {
         toast.info(res.warning, { duration: 6500 });
       }
     } catch (err) {
       if (reqId !== reqIdRef.current) return;
       toast.error(
-        err instanceof Error ? err.message : "Could not evaluate this prompt."
+        formatFriendlyError(err, "Could not evaluate this prompt right now.")
       );
     } finally {
       if (reqId === reqIdRef.current) {
@@ -210,14 +319,26 @@ export function ToolkitWorkbench() {
       if (reqId !== reqIdRef.current) return;
       setImproveResult(res);
       setLintReport(res.optimized_lint);
+      setLintSource("server");
+      setShowDiff(false);
       setActiveTab("revision");
+      setGuestHistory(
+        saveGuestHistoryItem({
+          prompt,
+          objective: objective.trim() || undefined,
+          optimizedPrompt: res.optimized_prompt,
+          score: res.optimized_lint.structural_score,
+          mode: "improve",
+        })
+      );
       toast.success(`Revised using ${res.provider} / ${res.model}`);
     } catch (err) {
       if (reqId !== reqIdRef.current) return;
       toast.error(
-        err instanceof Error
-          ? err.message
-          : "Configure a free LLM API key (e.g. Google Gemini) to run Improve.",
+        formatFriendlyError(
+          err,
+          "Could not generate a revision right now. Try again shortly."
+        ),
         { duration: 7000 }
       );
     } finally {
@@ -227,15 +348,90 @@ export function ToolkitWorkbench() {
     }
   };
 
-  const handleCopy = async (text: string) => {
+  const handleCopy = async (text: string, label?: string) => {
     try {
       await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-      toast.success("Copied to clipboard.");
+      if (!label) {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1800);
+      }
+      toast.success(label ? `${label} copied to clipboard.` : "Copied to clipboard.");
     } catch {
       toast.error("Copy failed. Select the text and copy manually.");
     }
+  };
+
+  const handleShare = async () => {
+    if (!prompt.trim() && !objective.trim()) {
+      toast.error("Add a prompt or objective before sharing.");
+      return;
+    }
+    const hash = encodeShareState({
+      prompt: prompt || undefined,
+      objective: objective.trim() || undefined,
+      rubricId,
+      source: "workbench",
+    });
+    if (!hash) {
+      toast.error("This prompt is too large for a shareable link.");
+      return;
+    }
+    const shareUrl = `${window.location.origin}${window.location.pathname}${window.location.search}${hash}`;
+    try {
+      window.history.replaceState(null, "", hash);
+    } catch {
+      // ignore history update failure
+    }
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      toast.success("Share link copied!");
+    } catch {
+      toast.error("Could not copy share link. Copy it from the address bar.");
+    }
+  };
+
+  const handleSendToCompare = () => {
+    setHandoff("compare", {
+      candidateA: prompt,
+      candidateB: improveResult?.optimized_prompt || "",
+      objective: objective.trim() || undefined,
+      rubricId,
+      source: "workbench",
+    });
+    router.push("/compare");
+  };
+
+  const handleOpenInBuilder = () => {
+    setHandoff("builder", {
+      objective: objective.trim() || undefined,
+      prompt: prompt || undefined,
+      taskType: rubricId,
+      source: "workbench",
+    });
+    router.push("/builder");
+  };
+
+  const handleRestoreHistory = (item: GuestHistoryItem) => {
+    setPrompt(item.prompt);
+    setObjective(item.objective || "");
+    setPromptError(null);
+    const report = lintPromptLocal({
+      prompt: item.prompt,
+      objective: item.objective,
+      task_type: rubricId,
+    });
+    setLintReport(report);
+    setLintSource("local");
+    setActiveTab("findings");
+    setShowHistory(false);
+    toast.info("Restored prompt from recent history.");
+  };
+
+  const handleClearHistory = () => {
+    clearGuestHistory();
+    setGuestHistory([]);
+    setShowHistory(false);
+    toast.success("Recent history cleared.");
   };
 
   const handleClear = () => {
@@ -245,11 +441,71 @@ export function ToolkitWorkbench() {
     setObjective("");
     setPromptError(null);
     setLintReport(null);
+    setLintSource(null);
     setEvalResult(null);
     setImproveResult(null);
     setShowDiff(false);
+    setShowExports(false);
     setActiveTab("findings");
   };
+
+  const exportPromptText = improveResult?.optimized_prompt || prompt;
+  const exportNotes = improveResult?.changes_made?.length
+    ? improveResult.changes_made
+    : undefined;
+  const exportScore =
+    lintReport?.structural_score ??
+    evalResult?.model_score ??
+    evalResult?.structural_score ??
+    null;
+
+  const handleDownloadMd = () => {
+    if (!exportPromptText.trim()) return;
+    const md = formatPromptAsMarkdown({
+      title: objective.trim() || "Prompt Master Export",
+      prompt: improveResult ? improveResult.original_prompt : prompt,
+      optimizedPrompt: improveResult?.optimized_prompt,
+      objective: objective.trim() || undefined,
+      taskType: rubricId,
+      score: exportScore,
+      estimatedTokens: lintReport?.estimated_tokens ?? null,
+      notes: exportNotes,
+    });
+    const ok = downloadTextFile(
+      "prompt-export.md",
+      md,
+      "text/markdown;charset=utf-8"
+    );
+    if (ok) toast.success("Markdown downloaded.");
+  };
+
+  const handleDownloadJson = () => {
+    if (!exportPromptText.trim()) return;
+    const json = formatPromptAsJson({
+      title: objective.trim() || "Prompt Master Export",
+      prompt: improveResult ? improveResult.original_prompt : prompt,
+      optimizedPrompt: improveResult?.optimized_prompt,
+      objective: objective.trim() || undefined,
+      taskType: rubricId,
+      score: exportScore,
+      estimatedTokens: lintReport?.estimated_tokens ?? null,
+      notes: exportNotes,
+    });
+    const ok = downloadTextFile(
+      "prompt-export.json",
+      json,
+      "application/json;charset=utf-8"
+    );
+    if (ok) toast.success("JSON downloaded.");
+  };
+
+  const diffLines =
+    showDiff && improveResult
+      ? computeLineDiff(
+          improveResult.original_prompt,
+          improveResult.optimized_prompt
+        )
+      : [];
 
   const isBusy = activeAction !== null;
   const wordCount = prompt.trim() ? prompt.trim().split(/\s+/).length : 0;
@@ -289,15 +545,86 @@ export function ToolkitWorkbench() {
           )}
         </div>
 
-        <Link
-          href="/dashboard"
-          className="slush-ghost px-4 text-[0.75rem] uppercase"
-        >
-          <FolderOpen className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>Projects &amp; Files</span>
-          <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-        </Link>
+        <div className="flex flex-wrap items-center gap-2">
+          {guestHistory.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowHistory((open) => !open)}
+              aria-expanded={showHistory}
+              className={cn(
+                "slush-ghost px-4 text-[0.75rem] uppercase cursor-pointer",
+                showHistory && "bg-[#e9ccff]"
+              )}
+            >
+              <History className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>Recent ({guestHistory.length})</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleShare}
+            className="slush-ghost px-4 text-[0.75rem] uppercase cursor-pointer"
+          >
+            <Share2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>Share</span>
+          </button>
+          <Link
+            href="/dashboard"
+            className="slush-ghost px-4 text-[0.75rem] uppercase"
+          >
+            <FolderOpen className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>Projects &amp; Files</span>
+            <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          </Link>
+        </div>
       </div>
+
+      {/* Collapsible Guest Recent History Drawer */}
+      {showHistory && guestHistory.length > 0 && (
+        <div className="px-5 sm:px-8 py-4 border-b border-black bg-[#e9ccff] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[0.75rem] font-bold uppercase tracking-[0.04em] text-[#000000]">
+              Recent runs (stored on this device)
+            </span>
+            <button
+              type="button"
+              onClick={handleClearHistory}
+              className="slush-ghost min-h-[44px] px-4 text-[0.75rem] uppercase cursor-pointer"
+            >
+              <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>Clear</span>
+            </button>
+          </div>
+          <ul className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-56 overflow-y-auto pr-1">
+            {guestHistory.map((item) => (
+              <li key={item.id}>
+                <button
+                  type="button"
+                  onClick={() => handleRestoreHistory(item)}
+                  className="w-full min-h-[44px] text-left rounded-[16px] border border-black bg-[#ffffff] hover:bg-[#e9e9e9] transition-colors px-3.5 py-2.5 flex flex-col gap-1 cursor-pointer"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[0.75rem] font-bold uppercase tracking-[0.02em] text-[#000000]">
+                      <span>{item.mode || "run"}</span>
+                      {typeof item.score === "number" && (
+                        <span className="rounded-full border border-black bg-[#ffd731] px-2 py-0.5 font-mono tabular-nums text-[0.7rem]">
+                          {Math.round(item.score)}
+                        </span>
+                      )}
+                    </span>
+                    <span className="text-[0.7rem] font-mono text-[#000000]/75 shrink-0">
+                      {formatHistoryTime(item.createdAt)}
+                    </span>
+                  </div>
+                  <p className="text-tier-caption text-[#000000] line-clamp-2 break-words">
+                    {item.objective?.trim() || item.prompt.trim()}
+                  </p>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {/* Main Split Pane: Left White Editor | Right Sky Wash Results */}
       <div className="grid grid-cols-1 lg:grid-cols-2">
@@ -316,6 +643,7 @@ export function ToolkitWorkbench() {
                 type="text"
                 value={objective}
                 onChange={(e) => setObjective(e.target.value)}
+                onKeyDown={handleEditorKeyDown}
                 placeholder="Extract invoice fields as JSON"
                 className="slush-field w-full min-h-[44px] px-4 text-base"
               />
@@ -374,6 +702,7 @@ export function ToolkitWorkbench() {
                 setPrompt(e.target.value);
                 if (promptError && e.target.value.trim()) setPromptError(null);
               }}
+              onKeyDown={handleEditorKeyDown}
               placeholder="Write or paste a prompt, system instruction, or tool description..."
               aria-invalid={Boolean(promptError)}
               aria-describedby={promptError ? "wb-prompt-error" : undefined}
@@ -412,44 +741,154 @@ export function ToolkitWorkbench() {
           </div>
 
           {/* Action Bar: Black Primary CTA 'Run Lint' + White Ghost Buttons */}
-          <div className="flex flex-wrap items-center gap-2.5 pt-4 border-t border-black">
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={runLint}
-              className="slush-cta px-6 text-tier-small uppercase cursor-pointer"
-            >
-              {activeAction === "lint" && (
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-              )}
-              <span>Run Lint</span>
-            </button>
+          <div className="space-y-2.5 pt-4 border-t border-black">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={runLint}
+                aria-keyshortcuts="Control+Enter Meta+Enter"
+                className="slush-cta px-6 text-tier-small uppercase cursor-pointer"
+              >
+                <span>Run Lint</span>
+                <span className="hidden sm:inline font-mono text-[0.7rem] font-normal opacity-80">
+                  ⌘/Ctrl+↵
+                </span>
+              </button>
 
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={runEvaluate}
-              className="slush-ghost px-5 text-tier-small uppercase cursor-pointer"
-            >
-              {activeAction === "evaluate" && (
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-              )}
-              <span>Evaluate</span>
-            </button>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={runEvaluate}
+                className="slush-ghost px-5 text-tier-small uppercase cursor-pointer"
+              >
+                {activeAction === "evaluate" && (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                )}
+                <span>Evaluate</span>
+              </button>
 
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={runImprove}
-              className="slush-ghost px-5 text-tier-small uppercase cursor-pointer"
-            >
-              {activeAction === "improve" ? (
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-              ) : (
-                <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
-              )}
-              <span>Improve (LLM)</span>
-            </button>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={runImprove}
+                className="slush-ghost px-5 text-tier-small uppercase cursor-pointer"
+              >
+                {activeAction === "improve" ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
+                )}
+                <span>Improve (LLM)</span>
+              </button>
+            </div>
+
+            {(prompt.trim() || improveResult) && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleSendToCompare}
+                  className="slush-ghost min-h-[44px] px-4 text-[0.75rem] uppercase cursor-pointer"
+                >
+                  <Scale className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Send to Compare</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleOpenInBuilder}
+                  className="slush-ghost min-h-[44px] px-4 text-[0.75rem] uppercase cursor-pointer"
+                >
+                  <Hammer className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Open in Builder</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowExports((open) => !open)}
+                  aria-expanded={showExports}
+                  className={cn(
+                    "slush-ghost min-h-[44px] px-4 text-[0.75rem] uppercase cursor-pointer",
+                    showExports && "bg-[#dceeff]"
+                  )}
+                >
+                  <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Export</span>
+                </button>
+              </div>
+            )}
+
+            {showExports && (prompt.trim() || improveResult) && (
+              <div className="flex flex-wrap items-center gap-2 rounded-[20px] border border-black bg-[#dceeff] p-2.5">
+                <button
+                  type="button"
+                  onClick={handleDownloadMd}
+                  className="slush-ghost min-h-[44px] px-3.5 text-[0.75rem] uppercase cursor-pointer"
+                >
+                  <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>.md</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadJson}
+                  className="slush-ghost min-h-[44px] px-3.5 text-[0.75rem] uppercase cursor-pointer"
+                >
+                  <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>.json</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleCopy(
+                      buildCliCommand(improveResult ? "improve" : "lint", {
+                        prompt: exportPromptText,
+                        objective: objective.trim() || undefined,
+                        taskType: rubricId,
+                      }),
+                      "CLI command"
+                    )
+                  }
+                  className="slush-ghost min-h-[44px] px-3.5 text-[0.75rem] uppercase cursor-pointer"
+                >
+                  <Terminal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>CLI</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleCopy(
+                      buildSkillStub({
+                        name: objective.trim() || `${rubricId}-prompt-skill`,
+                        description:
+                          objective.trim() ||
+                          `Reusable ${rubricId} prompt created in Prompt Master.`,
+                        prompt: exportPromptText,
+                      }),
+                      "SKILL.md"
+                    )
+                  }
+                  className="slush-ghost min-h-[44px] px-3.5 text-[0.75rem] uppercase cursor-pointer"
+                >
+                  <FileCode2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>SKILL.md</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleCopy(
+                      buildMcpPayload("lint_prompt", {
+                        prompt: exportPromptText,
+                        objective: objective.trim() || undefined,
+                        task_type: rubricId,
+                      }),
+                      "MCP JSON"
+                    )
+                  }
+                  className="slush-ghost min-h-[44px] px-3.5 text-[0.75rem] uppercase cursor-pointer"
+                >
+                  <Braces className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>MCP JSON</span>
+                </button>
+              </div>
+            )}
           </div>
         </div>
 
@@ -535,7 +974,9 @@ export function ToolkitWorkbench() {
                         </div>
                         <span className="slush-badge inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-black bg-[#ffffff] text-[#000000] text-[0.75rem] font-bold uppercase tracking-[0.032em]">
                           <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                          Instant Check · No Tokens
+                          {lintSource === "local"
+                            ? "Checked locally"
+                            : "Instant Check · No Tokens"}
                         </span>
                       </div>
 
@@ -754,15 +1195,15 @@ export function ToolkitWorkbench() {
                       No Revision Yet
                     </p>
                     <p className="text-tier-small text-[#000000]/80 max-w-sm">
-                      Connect an AI model such as Google Gemini (
-                      <code className="font-mono font-bold">gemini-3.5-flash-lite</code>)
-                      and click <strong>Improve (LLM)</strong>.
+                      Connect an AI model and click{" "}
+                      <strong>Improve (LLM)</strong> to generate a structured
+                      revision with an inline diff.
                     </p>
                     <Link
                       href="/integrations#providers"
                       className="slush-cta px-5 text-[0.75rem] uppercase mt-1"
                     >
-                      Set up AI model
+                      Connect AI model
                       <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
                     </Link>
                   </div>
@@ -778,8 +1219,9 @@ export function ToolkitWorkbench() {
                           {improveResult.optimized_lint.structural_score}
                         </span>
                       </div>
-                      <div className="flex items-center gap-2">
-                        {improveResult.diff && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {improveResult.original_prompt !==
+                          improveResult.optimized_prompt && (
                           <button
                             type="button"
                             onClick={() => setShowDiff((d) => !d)}
@@ -805,11 +1247,135 @@ export function ToolkitWorkbench() {
                       </div>
                     </div>
 
-                    <pre className="slush-card p-4 bg-[#ffffff] font-mono text-tier-small text-[#000000] whitespace-pre-wrap overflow-x-auto max-h-80">
-                      {showDiff && improveResult.diff
-                        ? improveResult.diff
-                        : improveResult.optimized_prompt}
-                    </pre>
+                    {showDiff ? (
+                      <div
+                        className="slush-card bg-[#ffffff] overflow-x-auto max-h-80 overflow-y-auto"
+                        aria-label="Visual line diff between original and revised prompt"
+                      >
+                        <table className="w-full border-collapse font-mono text-tier-caption">
+                          <tbody>
+                            {diffLines.map((line, idx) => {
+                              const rowClass =
+                                line.type === "added"
+                                  ? "bg-[#e6f7ee] text-[#000000]"
+                                  : line.type === "removed"
+                                  ? "bg-[#ffe9e3] text-[#000000]"
+                                  : "bg-[#ffffff] text-[#000000]";
+                              const marker =
+                                line.type === "added"
+                                  ? "+"
+                                  : line.type === "removed"
+                                  ? "−"
+                                  : " ";
+                              return (
+                                <tr
+                                  key={idx}
+                                  className={cn(
+                                    rowClass,
+                                    "border-b border-black/10 last:border-b-0"
+                                  )}
+                                >
+                                  <td className="w-9 select-none px-2 py-0.5 text-right text-[#000000]/60 tabular-nums border-r border-black/15">
+                                    {line.oldLine ?? ""}
+                                  </td>
+                                  <td className="w-9 select-none px-2 py-0.5 text-right text-[#000000]/60 tabular-nums border-r border-black/15">
+                                    {line.newLine ?? ""}
+                                  </td>
+                                  <td
+                                    className={cn(
+                                      "w-6 select-none px-1.5 py-0.5 text-center font-bold border-r border-black/15",
+                                      line.type === "added" && "bg-[#d0f0df]",
+                                      line.type === "removed" && "bg-[#ffd4c8]"
+                                    )}
+                                  >
+                                    {marker}
+                                  </td>
+                                  <td className="px-3 py-0.5 whitespace-pre-wrap break-words">
+                                    {line.text || " "}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : (
+                      <pre className="slush-card p-4 bg-[#ffffff] font-mono text-tier-small text-[#000000] whitespace-pre-wrap overflow-x-auto max-h-80">
+                        {improveResult.optimized_prompt}
+                      </pre>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleDownloadMd}
+                        className="slush-ghost min-h-[44px] px-3.5 text-[0.75rem] uppercase cursor-pointer"
+                      >
+                        <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>.md</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadJson}
+                        className="slush-ghost min-h-[44px] px-3.5 text-[0.75rem] uppercase cursor-pointer"
+                      >
+                        <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>.json</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleCopy(
+                            buildCliCommand("improve", {
+                              prompt: improveResult.optimized_prompt,
+                              objective: objective.trim() || undefined,
+                              taskType: rubricId,
+                            }),
+                            "CLI command"
+                          )
+                        }
+                        className="slush-ghost min-h-[44px] px-3.5 text-[0.75rem] uppercase cursor-pointer"
+                      >
+                        <Terminal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>CLI</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleCopy(
+                            buildSkillStub({
+                              name: objective.trim() || `${rubricId}-prompt-skill`,
+                              description:
+                                objective.trim() ||
+                                `Revised ${rubricId} prompt from Prompt Master.`,
+                              prompt: improveResult.optimized_prompt,
+                            }),
+                            "SKILL.md"
+                          )
+                        }
+                        className="slush-ghost min-h-[44px] px-3.5 text-[0.75rem] uppercase cursor-pointer"
+                      >
+                        <FileCode2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>SKILL.md</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleCopy(
+                            buildMcpPayload("improve_prompt", {
+                              prompt: improveResult.optimized_prompt,
+                              objective: objective.trim() || undefined,
+                              task_type: rubricId,
+                            }),
+                            "MCP JSON"
+                          )
+                        }
+                        className="slush-ghost min-h-[44px] px-3.5 text-[0.75rem] uppercase cursor-pointer"
+                      >
+                        <Braces className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>MCP JSON</span>
+                      </button>
+                    </div>
 
                     <div className="slush-card bg-[#e9ccff] p-4 space-y-2">
                       <p className="text-tier-small font-semibold text-[#000000]">

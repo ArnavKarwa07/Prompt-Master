@@ -3,6 +3,7 @@ Toolkit Routes
 Thin FastAPI wrapper exposing the shared `promptmaster` core engine to the web app.
 No duplicated business logic — delegates directly to `promptmaster.*`.
 """
+import math
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -144,8 +145,30 @@ async def toolkit_status():
     }
 
 
+def _get_optimize_limit() -> str:
+    return get_settings().rate_limit_optimize
+
+
+def _get_analyze_limit() -> str:
+    return get_settings().rate_limit_analyze
+
+
+def _get_toolkit_read_limit() -> str:
+    return get_settings().rate_limit_toolkit_read
+
+
+def _provider_error_to_http(exc: ProviderError) -> HTTPException:
+    headers = (
+        {"Retry-After": str(max(1, math.ceil(exc.retry_after_seconds)))}
+        if exc.retry_after_seconds is not None
+        else None
+    )
+    return HTTPException(status_code=exc.status_code, detail=exc.message, headers=headers)
+
+
 @router.post("/lint")
-async def api_lint_prompt(payload: LintRequest):
+@limiter.limit(_get_toolkit_read_limit)
+async def api_lint_prompt(request: Request, payload: LintRequest):
     """Run deterministic prompt linting (zero LLM calls)."""
     return lint_prompt(
         prompt=payload.prompt,
@@ -154,14 +177,6 @@ async def api_lint_prompt(payload: LintRequest):
         declared_variables=payload.declared_variables,
         context_text=payload.context_text,
     ).model_dump()
-
-
-def _get_optimize_limit() -> str:
-    return get_settings().rate_limit_optimize
-
-
-def _get_analyze_limit() -> str:
-    return get_settings().rate_limit_analyze
 
 
 @router.post("/build")
@@ -182,7 +197,7 @@ async def api_build_prompt(request: Request, payload: BuildRequest):
         )
         return result.model_dump()
     except ProviderError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        raise _provider_error_to_http(exc)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -204,7 +219,7 @@ async def api_improve_prompt(request: Request, payload: ImproveRequest):
         )
         return result.model_dump()
     except ProviderError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        raise _provider_error_to_http(exc)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -252,7 +267,7 @@ async def api_compare_prompts(request: Request, payload: CompareRequest):
         )
         return report.model_dump()
     except ProviderError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        raise _provider_error_to_http(exc)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
@@ -276,26 +291,29 @@ async def api_run_tests(request: Request, payload: TestRunRequest):
         )
         return report.model_dump()
     except ProviderError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        raise _provider_error_to_http(exc)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.get("/rubrics")
-async def api_list_rubrics():
+@limiter.limit(_get_toolkit_read_limit)
+async def api_list_rubrics(request: Request):
     """List all versioned evaluation rubrics."""
     return {"rubrics": [r.model_dump() for r in list_rubrics()]}
 
 
 @router.get("/templates")
-async def api_list_templates(category: Optional[str] = Query(default=None)):
+@limiter.limit(_get_toolkit_read_limit)
+async def api_list_templates(request: Request, category: Optional[str] = Query(default=None)):
     """List all versioned prompt templates."""
     items = list_templates(category=category)
     return {"count": len(items), "templates": [t.model_dump() for t in items]}
 
 
 @router.post("/templates/render")
-async def api_render_template(payload: RenderTemplateRequest):
+@limiter.limit(_get_toolkit_read_limit)
+async def api_render_template(request: Request, payload: RenderTemplateRequest):
     """Validate variables and render a prompt template."""
     try:
         result = render_prompt_template(payload.template_id, payload.variables)
@@ -307,7 +325,12 @@ async def api_render_template(payload: RenderTemplateRequest):
 
 
 @router.get("/knowledge")
-async def api_knowledge(q: Optional[str] = Query(default=None), top_k: int = Query(default=5, ge=1, le=20)):
+@limiter.limit(_get_toolkit_read_limit)
+async def api_knowledge(
+    request: Request,
+    q: Optional[str] = Query(default=None),
+    top_k: int = Query(default=5, ge=1, le=20),
+):
     """Browse knowledge base documents or run lexical full-text search."""
     if q and q.strip():
         return {"query": q, "results": search_knowledge(q, top_k=top_k)}
@@ -327,13 +350,15 @@ async def api_knowledge(q: Optional[str] = Query(default=None), top_k: int = Que
 
 
 @router.get("/knowledge/sources")
-async def api_knowledge_sources():
+@limiter.limit(_get_toolkit_read_limit)
+async def api_knowledge_sources(request: Request):
     """Return authoritative source citations and verification dates."""
     return {"sources": [s.model_dump() for s in load_sources()]}
 
 
 @router.get("/knowledge/{doc_id}")
-async def api_knowledge_doc(doc_id: str):
+@limiter.limit(_get_toolkit_read_limit)
+async def api_knowledge_doc(request: Request, doc_id: str):
     """Fetch full content for a single knowledge base markdown document."""
     try:
         return get_knowledge_doc(doc_id).model_dump()

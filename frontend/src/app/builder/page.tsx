@@ -1,10 +1,30 @@
 "use client";
 
-import { useState } from "react";
-import { Copy, Check, Hammer, Loader2, RotateCcw } from "lucide-react";
+import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+import {
+  Copy,
+  Check,
+  Hammer,
+  Loader2,
+  RotateCcw,
+  Download,
+  Terminal,
+  FileCode2,
+  Braces,
+  ArrowUpRight,
+} from "lucide-react";
 import { Header } from "@/components/header";
 import { Footer } from "@/components/footer";
 import { api, type BuildPromptResult } from "@/lib/api";
+import { consumeHandoff, setHandoff } from "@/lib/workspace-handoff";
+import {
+  buildCliCommand,
+  buildMcpPayload,
+  buildSkillStub,
+  downloadTextFile,
+  formatPromptAsMarkdown,
+} from "@/lib/export-utils";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 
@@ -26,6 +46,7 @@ const EXAMPLE_FIELDS = {
 };
 
 export default function BuilderPage() {
+  const router = useRouter();
   const [objective, setObjective] = useState("");
   const [role, setRole] = useState("");
   const [taskDescription, setTaskDescription] = useState("");
@@ -43,6 +64,21 @@ export default function BuilderPage() {
   );
   const [result, setResult] = useState<BuildPromptResult | null>(null);
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      const handoff = consumeHandoff("builder");
+      if (!handoff) return;
+      if (handoff.objective) setObjective(handoff.objective);
+      if (handoff.prompt) setTaskDescription(handoff.prompt);
+      toast.info("Loaded draft context into Builder.");
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const loadExample = () => {
     setObjective(EXAMPLE_FIELDS.objective);
@@ -129,6 +165,46 @@ export default function BuilderPage() {
     } catch {
       toast.error("Copy failed. Select the text and copy manually.");
     }
+  };
+
+  const handleCopyText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast.success(`${label} copied to clipboard.`);
+    } catch {
+      toast.error("Copy failed. Select the text and copy manually.");
+    }
+  };
+
+  const handleDownloadMd = () => {
+    if (!result) return;
+    const md = formatPromptAsMarkdown({
+      title: objective.trim() || "Built Prompt",
+      prompt: result.prompt,
+      objective: objective.trim() || undefined,
+      score: result.lint_report.structural_score,
+      estimatedTokens: result.estimated_tokens,
+      notes:
+        result.sections_included.length > 0
+          ? [`Sections: ${result.sections_included.join(", ")}`]
+          : undefined,
+    });
+    const ok = downloadTextFile(
+      "built-prompt.md",
+      md,
+      "text/markdown;charset=utf-8"
+    );
+    if (ok) toast.success("Markdown downloaded.");
+  };
+
+  const handleTestInWorkbench = () => {
+    if (!result) return;
+    setHandoff("workbench", {
+      prompt: result.prompt,
+      objective: objective.trim() || undefined,
+      source: "builder",
+    });
+    router.push("/#workbench");
   };
 
   return (
@@ -505,6 +581,76 @@ export default function BuilderPage() {
                       <pre className="w-full p-5 rounded-[20px] border border-black bg-[#ffffff] text-sm font-mono leading-relaxed whitespace-pre-wrap break-words max-h-[620px] overflow-y-auto text-[#000000]">
                         {result.prompt}
                       </pre>
+
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={handleTestInWorkbench}
+                          className="slush-cta min-h-[44px] px-4 rounded-full bg-[#000000] text-[#ffffff] border border-black text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <ArrowUpRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>Test in Workbench</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleDownloadMd}
+                          className="slush-ghost min-h-[44px] px-4 rounded-full bg-[#ffffff] text-[#000000] border border-black text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#e9e9e9] cursor-pointer"
+                        >
+                          <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>Download .md</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleCopyText(
+                              buildSkillStub({
+                                name: objective.trim() || "built-prompt-skill",
+                                description:
+                                  objective.trim() ||
+                                  "Prompt built with Prompt Master Builder.",
+                                prompt: result.prompt,
+                              }),
+                              "SKILL.md"
+                            )
+                          }
+                          className="slush-ghost min-h-[44px] px-4 rounded-full bg-[#ffffff] text-[#000000] border border-black text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#e9e9e9] cursor-pointer"
+                        >
+                          <FileCode2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>Copy SKILL.md</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleCopyText(
+                              buildCliCommand("lint", {
+                                prompt: result.prompt,
+                                objective: objective.trim() || undefined,
+                              }),
+                              "CLI command"
+                            )
+                          }
+                          className="slush-ghost min-h-[44px] px-4 rounded-full bg-[#ffffff] text-[#000000] border border-black text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#e9e9e9] cursor-pointer"
+                        >
+                          <Terminal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>Copy CLI</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleCopyText(
+                              buildMcpPayload("lint_prompt", {
+                                prompt: result.prompt,
+                                objective: objective.trim() || undefined,
+                              }),
+                              "MCP JSON"
+                            )
+                          }
+                          className="slush-ghost min-h-[44px] px-4 rounded-full bg-[#ffffff] text-[#000000] border border-black text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#e9e9e9] cursor-pointer"
+                        >
+                          <Braces className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>Copy MCP JSON</span>
+                        </button>
+                      </div>
 
                       <div className="flex flex-wrap items-center gap-2 pt-1">
                         <span

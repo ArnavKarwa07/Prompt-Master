@@ -55,7 +55,8 @@ def test_root_and_health_endpoints(client):
     assert body["status"] == "healthy"
     assert set(body["agents_available"]) == {"coding", "creative", "analyst", "general"}
     assert "services" in body
-    assert body["services"]["groq_configured"] is False
+    assert "groq_configured" not in body["services"]
+    assert body["services"]["llm_configured"] is False
 
 
 def test_list_agents_works_without_groq_key(client):

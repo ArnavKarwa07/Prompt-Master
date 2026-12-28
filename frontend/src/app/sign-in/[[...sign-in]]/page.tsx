@@ -4,6 +4,8 @@ import { SignIn } from "@clerk/nextjs";
 import { ArrowLeft, KeyRound } from "lucide-react";
 import { isClerkServerConfigured } from "@/lib/auth-config";
 
+export const dynamic = "force-dynamic";
+
 export const metadata: Metadata = {
   title: "Sign In",
   description:

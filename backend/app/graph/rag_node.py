@@ -44,23 +44,12 @@ class KnowledgeChunk:
 
 
 class PromptEngineeringKnowledgeBase:
-    """Loads prompt_engineering_kb.md and indexes chunks with TF-IDF cosine similarity."""
+    """Loads promptmaster knowledge reference docs and indexes chunks with TF-IDF."""
 
     def __init__(self, kb_path: Optional[Path] = None):
         self.chunks: List[KnowledgeChunk] = []
         self._index: Optional[TfidfIndex[KnowledgeChunk]] = None
         self._load_knowledge_base(kb_path)
-
-    def _get_kb_path(self) -> Path:
-        possible_paths = [
-            Path(__file__).parent.parent.parent / "knowledge_base" / "prompt_engineering_kb.md",
-            Path("knowledge_base/prompt_engineering_kb.md"),
-            Path("backend/knowledge_base/prompt_engineering_kb.md"),
-        ]
-        for path in possible_paths:
-            if path.exists():
-                return path
-        return possible_paths[0]
 
     def _load_knowledge_base(self, kb_path: Optional[Path] = None) -> None:
         if kb_path is not None and kb_path.exists():
@@ -70,7 +59,7 @@ class PromptEngineeringKnowledgeBase:
             except Exception as e:
                 logger.warning("Error loading knowledge base (%s); using defaults", type(e).__name__)
         else:
-            # Prefer the modernized, source-backed promptmaster knowledge references
+            # Load the modernized, source-backed promptmaster/knowledge/refs/ docs
             try:
                 from promptmaster.knowledge.index import list_knowledge_docs
 
@@ -82,15 +71,8 @@ class PromptEngineeringKnowledgeBase:
                         if d.content.strip()
                     ]
             except Exception as e:
-                logger.debug("promptmaster.knowledge unavailable (%s); trying legacy markdown", type(e).__name__)
+                logger.warning("promptmaster.knowledge unavailable (%s); using defaults", type(e).__name__)
 
-        if not self.chunks:
-            target = kb_path or self._get_kb_path()
-            if target.exists():
-                try:
-                    self._parse_markdown(target.read_text(encoding="utf-8"))
-                except Exception:
-                    pass
         if not self.chunks:
             self._load_default_knowledge()
 

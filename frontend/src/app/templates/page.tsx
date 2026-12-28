@@ -1,7 +1,18 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Copy, Check, Loader2, Search, AlertCircle } from "lucide-react";
+import { useRouter } from "next/navigation";
+import {
+  Copy,
+  Check,
+  Loader2,
+  Search,
+  AlertCircle,
+  ArrowUpRight,
+  Scale,
+  Download,
+  Terminal,
+} from "lucide-react";
 import { Header } from "@/components/header";
 import { Footer } from "@/components/footer";
 import {
@@ -9,10 +20,17 @@ import {
   type PromptTemplate,
   type RenderedTemplateResult,
 } from "@/lib/api";
+import { setHandoff } from "@/lib/workspace-handoff";
+import {
+  buildCliCommand,
+  downloadTextFile,
+  formatPromptAsMarkdown,
+} from "@/lib/export-utils";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 
 export default function TemplatesPage() {
+  const router = useRouter();
   const [templates, setTemplates] = useState<PromptTemplate[]>([]);
   const [selected, setSelected] = useState<PromptTemplate | null>(null);
   const [filter, setFilter] = useState("");
@@ -213,6 +231,61 @@ export default function TemplatesPage() {
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
       toast.success("Rendered prompt copied.");
+    } catch {
+      toast.error("Copy failed. Select the text and copy manually.");
+    }
+  };
+
+  const handleTryInWorkbench = () => {
+    if (!rendered || !selected) return;
+    setHandoff("workbench", {
+      prompt: rendered.rendered_prompt,
+      objective: selected.description,
+      templateId: selected.id,
+      source: "templates",
+    });
+    router.push("/#workbench");
+  };
+
+  const handleSendToCompare = () => {
+    if (!rendered || !selected) return;
+    setHandoff("compare", {
+      candidateA: rendered.rendered_prompt,
+      objective: selected.description,
+      templateId: selected.id,
+      source: "templates",
+    });
+    router.push("/compare");
+  };
+
+  const handleDownloadMd = () => {
+    if (!rendered || !selected) return;
+    const md = formatPromptAsMarkdown({
+      title: selected.name,
+      prompt: rendered.rendered_prompt,
+      objective: selected.description,
+      taskType: selected.category,
+      score: rendered.lint_report.structural_score,
+      estimatedTokens: rendered.lint_report.estimated_tokens,
+    });
+    const safeSlug = selected.id.replace(/[^a-z0-9_-]+/gi, "-").toLowerCase();
+    const ok = downloadTextFile(
+      `${safeSlug || "template-prompt"}.md`,
+      md,
+      "text/markdown;charset=utf-8"
+    );
+    if (ok) toast.success("Markdown downloaded.");
+  };
+
+  const handleCopyCli = async () => {
+    if (!rendered || !selected) return;
+    try {
+      const cmd = buildCliCommand("lint", {
+        prompt: rendered.rendered_prompt,
+        objective: selected.description,
+      });
+      await navigator.clipboard.writeText(cmd);
+      toast.success("CLI command copied to clipboard.");
     } catch {
       toast.error("Copy failed. Select the text and copy manually.");
     }
@@ -498,6 +571,40 @@ export default function TemplatesPage() {
                         <pre className="p-5 rounded-[20px] border border-black bg-[#dceeff] text-sm font-mono whitespace-pre-wrap break-words max-h-[460px] overflow-y-auto text-[#000000] leading-relaxed">
                           {rendered.rendered_prompt}
                         </pre>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleTryInWorkbench}
+                            className="slush-cta min-h-[44px] px-4 rounded-full bg-[#000000] text-[#ffffff] border border-black text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <ArrowUpRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>Try in Workbench</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleSendToCompare}
+                            className="slush-ghost min-h-[44px] px-4 rounded-full bg-[#ffffff] text-[#000000] border border-black text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#e9e9e9] cursor-pointer"
+                          >
+                            <Scale className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>Send to Compare</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleDownloadMd}
+                            className="slush-ghost min-h-[44px] px-4 rounded-full bg-[#ffffff] text-[#000000] border border-black text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#e9e9e9] cursor-pointer"
+                          >
+                            <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>Download .md</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleCopyCli}
+                            className="slush-ghost min-h-[44px] px-4 rounded-full bg-[#ffffff] text-[#000000] border border-black text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#e9e9e9] cursor-pointer"
+                          >
+                            <Terminal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>Copy CLI</span>
+                          </button>
+                        </div>
                       </div>
                     )}
                   </div>

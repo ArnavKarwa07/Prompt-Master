@@ -2,6 +2,7 @@
 Supabase Client Module
 Handles connection to Supabase for database, pgvector, and storage operations.
 """
+import asyncio
 from functools import lru_cache
 import logging
 from typing import Optional
@@ -51,12 +52,12 @@ class SupabaseService:
         """Fetch user by Clerk user ID."""
         try:
             db_id = self._db_user_id(user_id)
-            result = (
+            result = await asyncio.to_thread(
                 self.client.table("users")
                 .select("*")
                 .eq("id", db_id)
                 .limit(1)
-                .execute()
+                .execute
             )
             data = result.data or []
             return data[0] if isinstance(data, list) and len(data) > 0 else None
@@ -73,10 +74,10 @@ class SupabaseService:
         """Create a user record (idempotent via upsert on primary key)."""
         try:
             db_id = self._db_user_id(user_id)
-            result = (
+            result = await asyncio.to_thread(
                 self.client.table("users")
                 .upsert({"id": db_id, "email": email}, on_conflict="id")
-                .execute()
+                .execute
             )
             return result.data[0]
         except Exception as e:
@@ -98,10 +99,10 @@ class SupabaseService:
         """Create a new project for a user."""
         try:
             db_id = self._db_user_id(user_id)
-            result = (
+            result = await asyncio.to_thread(
                 self.client.table("projects")
                 .insert({"user_id": db_id, "name": name})
-                .execute()
+                .execute
             )
             return result.data[0]
         except Exception as e:
@@ -115,12 +116,12 @@ class SupabaseService:
         """Get all projects for a user ordered by newest first."""
         try:
             db_id = self._db_user_id(user_id)
-            result = (
+            result = await asyncio.to_thread(
                 self.client.table("projects")
                 .select("*")
                 .eq("user_id", db_id)
                 .order("created_at", desc=True)
-                .execute()
+                .execute
             )
             return result.data or []
         except Exception as e:
@@ -133,12 +134,12 @@ class SupabaseService:
     async def get_project(self, project_id: str) -> dict | None:
         """Get a single project by UUID."""
         try:
-            result = (
+            result = await asyncio.to_thread(
                 self.client.table("projects")
                 .select("*")
                 .eq("id", project_id)
                 .limit(1)
-                .execute()
+                .execute
             )
             data = result.data or []
             return data[0] if isinstance(data, list) and len(data) > 0 else None
@@ -160,7 +161,10 @@ class SupabaseService:
                     files = await self.list_project_files(user_id, project_id)
                     paths = [f["path"] for f in files if f.get("path")]
                     if paths:
-                        self.client.storage.from_(self.settings.storage_bucket).remove(paths)
+                        await asyncio.to_thread(
+                            self.client.storage.from_(self.settings.storage_bucket).remove,
+                            paths,
+                        )
                 except Exception as storage_err:
                     logger.warning(
                         "Failed to remove storage files while deleting project (%s)",
@@ -170,13 +174,17 @@ class SupabaseService:
             # Best-effort cleanup of dependent rows (also handled by ON DELETE CASCADE where present)
             for table in ("user_context_vectors", "project_context", "prompt_history"):
                 try:
-                    self.client.table(table).delete().eq("project_id", project_id).execute()
+                    await asyncio.to_thread(
+                        self.client.table(table).delete().eq("project_id", project_id).execute
+                    )
                 except Exception as dep_err:
                     logger.debug(
                         "Skipping cleanup on %s (%s)", table, type(dep_err).__name__
                     )
 
-            self.client.table("projects").delete().eq("id", project_id).execute()
+            await asyncio.to_thread(
+                self.client.table("projects").delete().eq("id", project_id).execute
+            )
             return True
         except Exception as e:
             msg = str(e)
@@ -196,7 +204,7 @@ class SupabaseService:
     ) -> dict:
         """Save a prompt to history (v1 schema compatibility)."""
         try:
-            result = (
+            result = await asyncio.to_thread(
                 self.client.table("prompt_history")
                 .insert(
                     {
@@ -207,7 +215,7 @@ class SupabaseService:
                         "optimized_prompt": optimized_prompt[:2000] if optimized_prompt else None,
                     }
                 )
-                .execute()
+                .execute
             )
             return result.data[0]
         except Exception as e:
@@ -220,13 +228,13 @@ class SupabaseService:
     async def get_prompt_history(self, project_id: str, limit: int = 20) -> list:
         """Get prompt history for a project."""
         try:
-            result = (
+            result = await asyncio.to_thread(
                 self.client.table("prompt_history")
                 .select("*")
                 .eq("project_id", project_id)
                 .order("created_at", desc=True)
                 .limit(limit)
-                .execute()
+                .execute
             )
             return result.data or []
         except Exception as e:
@@ -240,7 +248,7 @@ class SupabaseService:
         """Get global prompt history across all projects for a user (v1 schema)."""
         try:
             db_id = self._db_user_id(user_id)
-            result = (
+            result = await asyncio.to_thread(
                 self.client.table("prompt_history")
                 .select(
                     "id,prompt_text,optimized_prompt,agent_used,score,created_at,project_id,projects!inner(user_id,name)"
@@ -248,7 +256,7 @@ class SupabaseService:
                 .eq("projects.user_id", db_id)
                 .order("created_at", desc=True)
                 .limit(limit)
-                .execute()
+                .execute
             )
             return result.data or []
         except Exception as e:
@@ -262,12 +270,12 @@ class SupabaseService:
         """Ensure a user has at most `cap` prompt history entries (v1 schema)."""
         try:
             db_id = self._db_user_id(user_id)
-            result = (
+            result = await asyncio.to_thread(
                 self.client.table("prompt_history")
                 .select("id,created_at,projects!inner(user_id)")
                 .eq("projects.user_id", db_id)
                 .order("created_at", desc=True)
-                .execute()
+                .execute
             )
             rows = result.data or []
             if len(rows) <= cap:
@@ -275,11 +283,11 @@ class SupabaseService:
             ids_to_delete = [r["id"] for r in rows[cap:]]
             if not ids_to_delete:
                 return 0
-            del_result = (
+            del_result = await asyncio.to_thread(
                 self.client.table("prompt_history")
                 .delete()
                 .in_("id", ids_to_delete)
-                .execute()
+                .execute
             )
             return len(del_result.data or ids_to_delete)
         except Exception as e:
@@ -315,7 +323,9 @@ class SupabaseService:
             if project_id:
                 record["project_id"] = project_id
 
-            result = self.client.table("prompt_history").insert(record).execute()
+            result = await asyncio.to_thread(
+                self.client.table("prompt_history").insert(record).execute
+            )
             return result.data[0]
         except Exception as e:
             msg = str(e)
@@ -343,7 +353,9 @@ class SupabaseService:
             if project_id:
                 query = query.eq("project_id", project_id)
 
-            result = query.order("created_at", desc=True).limit(limit).execute()
+            result = await asyncio.to_thread(
+                query.order("created_at", desc=True).limit(limit).execute
+            )
             data = result.data or []
             for item in data:
                 projects_obj = item.pop("projects", None)
@@ -362,12 +374,12 @@ class SupabaseService:
         """Ensure a user has at most `cap` prompt history entries (v2 schema)."""
         try:
             db_id = self._db_user_id(user_id)
-            result = (
+            result = await asyncio.to_thread(
                 self.client.table("prompt_history")
                 .select("id,created_at")
                 .eq("user_id", db_id)
                 .order("created_at", desc=True)
-                .execute()
+                .execute
             )
             rows = result.data or []
             if len(rows) <= cap:
@@ -375,7 +387,9 @@ class SupabaseService:
             ids_to_delete = [r["id"] for r in rows[cap:]]
             if not ids_to_delete:
                 return 0
-            self.client.table("prompt_history").delete().in_("id", ids_to_delete).execute()
+            await asyncio.to_thread(
+                self.client.table("prompt_history").delete().in_("id", ids_to_delete).execute
+            )
             return len(ids_to_delete)
         except Exception as e:
             msg = str(e)
@@ -401,7 +415,9 @@ class SupabaseService:
                 }
                 for emb, summary, meta in zip(embeddings, summaries, metadata)
             ]
-            result = self.client.table("knowledge_vectors").insert(records).execute()
+            result = await asyncio.to_thread(
+                self.client.table("knowledge_vectors").insert(records).execute
+            )
             return result.data or []
         except Exception as e:
             msg = str(e)
@@ -413,9 +429,11 @@ class SupabaseService:
     async def clear_knowledge_vectors(self) -> None:
         """Delete all rows from knowledge_vectors (used before re-seeding)."""
         try:
-            self.client.table("knowledge_vectors").delete().neq(
-                "id", "00000000-0000-0000-0000-000000000000"
-            ).execute()
+            await asyncio.to_thread(
+                self.client.table("knowledge_vectors").delete().neq(
+                    "id", "00000000-0000-0000-0000-000000000000"
+                ).execute
+            )
         except Exception as e:
             logger.error("Error clearing knowledge vectors: %s", type(e).__name__)
             raise
@@ -428,14 +446,16 @@ class SupabaseService:
     ) -> list:
         """Search shared knowledge_vectors using pgvector cosine similarity."""
         try:
-            result = self.client.rpc(
-                "match_knowledge_vectors",
-                {
-                    "query_embedding": query_embedding,
-                    "match_threshold": match_threshold,
-                    "match_count": match_count,
-                },
-            ).execute()
+            result = await asyncio.to_thread(
+                self.client.rpc(
+                    "match_knowledge_vectors",
+                    {
+                        "query_embedding": query_embedding,
+                        "match_threshold": match_threshold,
+                        "match_count": match_count,
+                    },
+                ).execute
+            )
             return result.data or []
         except Exception as e:
             logger.warning("Knowledge vector search unavailable (%s)", type(e).__name__)
@@ -452,13 +472,13 @@ class SupabaseService:
         processed: bool = False,
     ) -> dict | None:
         """Record or update metadata in the project_context table."""
-        existing = (
+        existing = await asyncio.to_thread(
             self.client.table("project_context")
             .select("id")
             .eq("project_id", project_id)
             .eq("file_name", file_name)
             .limit(1)
-            .execute()
+            .execute
         )
         payload = {
             "project_id": project_id,
@@ -470,26 +490,28 @@ class SupabaseService:
         }
         if existing.data:
             record_id = existing.data[0]["id"]
-            res = (
+            res = await asyncio.to_thread(
                 self.client.table("project_context")
                 .update(payload)
                 .eq("id", record_id)
-                .execute()
+                .execute
             )
             return res.data[0] if res.data else None
 
-        res = self.client.table("project_context").insert(payload).execute()
+        res = await asyncio.to_thread(
+            self.client.table("project_context").insert(payload).execute
+        )
         return res.data[0] if res.data else None
 
     async def delete_project_context_record(self, project_id: str, file_name: str) -> None:
         """Delete metadata record for a specific file from project_context."""
         try:
-            (
+            await asyncio.to_thread(
                 self.client.table("project_context")
                 .delete()
                 .eq("project_id", project_id)
                 .eq("file_name", file_name)
-                .execute()
+                .execute
             )
         except Exception as e:
             logger.debug("Skipping project_context delete (%s)", type(e).__name__)
@@ -498,12 +520,13 @@ class SupabaseService:
     async def ensure_bucket_exists(self) -> bool:
         """Ensure the private storage bucket exists, creating it if missing."""
         try:
-            buckets = self.client.storage.list_buckets()
+            buckets = await asyncio.to_thread(self.client.storage.list_buckets)
             bucket_names = [b.name for b in buckets]
 
             if self.settings.storage_bucket not in bucket_names:
                 logger.info("Creating storage bucket: %s", self.settings.storage_bucket)
-                self.client.storage.create_bucket(
+                await asyncio.to_thread(
+                    self.client.storage.create_bucket,
                     self.settings.storage_bucket,
                     options={"public": False},
                 )
@@ -518,7 +541,8 @@ class SupabaseService:
             await self.ensure_bucket_exists()
             storage_path = f"{self._db_user_id(user_id)}/{file_path}"
 
-            self.client.storage.from_(self.settings.storage_bucket).upload(
+            await asyncio.to_thread(
+                self.client.storage.from_(self.settings.storage_bucket).upload,
                 storage_path,
                 file_content,
                 {"content-type": "application/octet-stream", "upsert": "true"},
@@ -538,8 +562,10 @@ class SupabaseService:
     async def get_signed_file_url(self, storage_path: str, expires_in: int = 3600) -> str:
         """Generate a short-lived signed URL for a file in the private bucket."""
         try:
-            result = self.client.storage.from_(self.settings.storage_bucket).create_signed_url(
-                storage_path, expires_in
+            result = await asyncio.to_thread(
+                self.client.storage.from_(self.settings.storage_bucket).create_signed_url,
+                storage_path,
+                expires_in,
             )
             if isinstance(result, dict):
                 return result.get("signedURL") or result.get("signedUrl") or ""
@@ -554,7 +580,10 @@ class SupabaseService:
     async def delete_file(self, storage_path: str) -> bool:
         """Delete a file from storage."""
         try:
-            self.client.storage.from_(self.settings.storage_bucket).remove([storage_path])
+            await asyncio.to_thread(
+                self.client.storage.from_(self.settings.storage_bucket).remove,
+                [storage_path],
+            )
             return True
         except Exception as e:
             msg = str(e)
@@ -580,7 +609,10 @@ class SupabaseService:
         try:
             db_user_id = self._db_user_id(user_id)
             storage_prefix = f"{db_user_id}/{project_id}"
-            files = self.client.storage.from_(self.settings.storage_bucket).list(storage_prefix)
+            files = await asyncio.to_thread(
+                self.client.storage.from_(self.settings.storage_bucket).list,
+                storage_prefix,
+            )
 
             results: list[dict] = []
             for f in files or []:
@@ -606,7 +638,10 @@ class SupabaseService:
     async def get_file_content(self, storage_path: str) -> bytes | None:
         """Download file content from storage."""
         try:
-            return self.client.storage.from_(self.settings.storage_bucket).download(storage_path)
+            return await asyncio.to_thread(
+                self.client.storage.from_(self.settings.storage_bucket).download,
+                storage_path,
+            )
         except Exception as e:
             logger.warning("Error downloading file (%s)", type(e).__name__)
             return None
@@ -715,7 +750,9 @@ class SupabaseService:
                     record["project_id"] = project_id
                 records.append(record)
 
-            result = self.client.table("user_context_vectors").insert(records).execute()
+            result = await asyncio.to_thread(
+                self.client.table("user_context_vectors").insert(records).execute
+            )
             return result.data or []
         except Exception as e:
             msg = str(e)
@@ -744,7 +781,9 @@ class SupabaseService:
             if project_id:
                 params["p_project_id"] = project_id
 
-            result = self.client.rpc("match_user_context_vectors", params).execute()
+            result = await asyncio.to_thread(
+                self.client.rpc("match_user_context_vectors", params).execute
+            )
             return result.data or []
         except Exception as e:
             logger.warning("User context vector search unavailable (%s)", type(e).__name__)
@@ -759,13 +798,13 @@ class SupabaseService:
         """Delete previously indexed vectors for a single project file (before re-upload)."""
         try:
             db_user_id = self._db_user_id(user_id)
-            result = (
+            result = await asyncio.to_thread(
                 self.client.table("user_context_vectors")
                 .delete()
                 .eq("user_id", db_user_id)
                 .eq("project_id", project_id)
                 .eq("file_name", file_name)
-                .execute()
+                .execute
             )
             return len(result.data or [])
         except Exception as e:
@@ -781,7 +820,7 @@ class SupabaseService:
             query = self.client.table("user_context_vectors").delete().eq("user_id", db_user_id)
             if project_id:
                 query = query.eq("project_id", project_id)
-            result = query.execute()
+            result = await asyncio.to_thread(query.execute)
             return len(result.data or [])
         except Exception as e:
             msg = str(e)

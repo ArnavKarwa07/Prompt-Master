@@ -9,13 +9,6 @@ python-dotenv==1.2.5
 mcp==2.4.1
 sse-starlette==3.0.3
 
-# LangChain & LangGraph (legacy /api/v1/prompts/optimize workflow)
-langchain==0.3.13
-langgraph==0.2.55
-langchain-groq==0.2.1
-langchain-openai==0.2.14
-langchain-community==0.3.13
-
 # Supabase (optional; only required for authenticated web workspace features)
 supabase==2.34.3
 pgvector==0.3.6

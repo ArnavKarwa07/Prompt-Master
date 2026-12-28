@@ -35,7 +35,6 @@ COPY --from=builder /opt/venv /opt/venv
 COPY --chown=appuser:appuser pyproject.toml requirements.txt ./
 COPY --chown=appuser:appuser app ./app
 COPY --chown=appuser:appuser promptmaster ./promptmaster
-COPY --chown=appuser:appuser knowledge_base ./knowledge_base
 
 USER appuser
 

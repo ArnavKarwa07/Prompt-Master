@@ -227,7 +227,7 @@ Open `http://localhost:3000` (Workbench lives at `/`, plus `/builder`, `/compare
 
 ## Knowledge Base & No-Vector-DB Architecture
 
-The legacy monolithic `ComprehensiveAIPromptEngineeringGuide.txt` is excluded from runtime use. Active references live in `backend/promptmaster/knowledge/refs/` with citations tracked in `backend/promptmaster/knowledge/sources.json` (last verified `2026-12-27`), separating stable principles from provider-specific notes.
+The legacy monolithic `ComprehensiveAIPromptEngineeringGuide.txt` has been removed from the repository. Active references live in `backend/promptmaster/knowledge/refs/` with citations tracked in `backend/promptmaster/knowledge/sources.json` (last verified `2026-12-27`), separating stable principles from provider-specific notes.
 
 A vector database is **not required** for Prompt Master's core engine, MCP server, CLI, Agent Skill, or knowledge base. Pure-Python lexical TF-IDF search handles the curated Markdown corpus cleanly with zero external embedding credentials. (Optional pgvector support remains available only in the companion web app's project-file upload feature.)
 

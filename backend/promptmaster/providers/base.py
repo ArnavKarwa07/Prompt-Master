@@ -8,11 +8,18 @@ from pydantic import BaseModel, Field
 class ProviderError(Exception):
     """Structured error raised by LLM provider adapters."""
 
-    def __init__(self, code: str, message: str, status_code: int = 502):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        status_code: int = 502,
+        retry_after_seconds: Optional[float] = None,
+    ):
         super().__init__(message)
         self.code = code
         self.message = message
         self.status_code = status_code
+        self.retry_after_seconds = retry_after_seconds
 
 
 class ChatMessage(BaseModel):

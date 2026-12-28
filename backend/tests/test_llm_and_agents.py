@@ -119,7 +119,7 @@ def test_validate_and_normalize_recomputes_score_and_clamps():
 async def test_agent_evaluate_retries_once_on_malformed_json():
     agent = get_agent("creative")
     fake_llm = AsyncMock()
-    fake_llm.ainvoke.side_effect = [
+    fake_llm.generate.side_effect = [
         SimpleNamespace(content="Sorry, here is prose instead of JSON."),
         SimpleNamespace(
             content="""```json
@@ -156,11 +156,12 @@ async def test_agent_evaluate_retries_once_on_malformed_json():
             "project_context": "",
             "error": None,
             "error_status_code": None,
+            "error_retry_after": None,
         }
     )
     assert result["error"] is None
     assert result["score"] == 70
-    assert fake_llm.ainvoke.call_count == 2
+    assert fake_llm.generate.call_count == 2
 
 
 @pytest.mark.asyncio
@@ -181,6 +182,7 @@ async def test_agent_evaluate_handles_missing_api_key_cleanly():
             "project_context": "",
             "error": None,
             "error_status_code": None,
+            "error_retry_after": None,
         }
     )
     assert result["error"] is not None
@@ -193,7 +195,7 @@ async def test_agent_evaluate_handles_missing_api_key_cleanly():
 async def test_supervisor_classifies_and_normalizes_percentage_confidence():
     sup = Supervisor()
     sup._llm = AsyncMock()
-    sup._llm.ainvoke.return_value = SimpleNamespace(
+    sup._llm.generate.return_value = SimpleNamespace(
         content='{"agent": "analyst", "confidence": 87, "reasoning": "Data analysis request."}'
     )
     result = await sup.classify("Analyze Q4 sales churn", "Find churn drivers")
@@ -205,7 +207,7 @@ async def test_supervisor_classifies_and_normalizes_percentage_confidence():
 async def test_supervisor_unknown_agent_falls_back_to_general():
     sup = Supervisor()
     sup._llm = AsyncMock()
-    sup._llm.ainvoke.return_value = SimpleNamespace(
+    sup._llm.generate.return_value = SimpleNamespace(
         content='{"agent": "wizard", "confidence": 0.9, "reasoning": "Unknown type"}'
     )
     result = await sup.classify("Cast a spell", "Fun")
@@ -217,7 +219,7 @@ async def test_supervisor_unknown_agent_falls_back_to_general():
 async def test_supervisor_error_falls_back_to_general():
     sup = Supervisor()
     sup._llm = AsyncMock()
-    sup._llm.ainvoke.side_effect = LLMError("rate_limit", "Rate limited", 429)
+    sup._llm.generate.side_effect = LLMError("rate_limit", "Rate limited", 429)
     result = await sup.classify("Write code", "Build API")
     assert result["agent"] == "general"
     assert result["confidence"] == 0.5

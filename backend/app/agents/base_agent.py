@@ -18,12 +18,13 @@ from app.core.llm import (
     extract_response_text,
     sanitize_untrusted_text,
 )
+from promptmaster.providers.base import ChatMessage, LLMRequest, ProviderError
 
 logger = logging.getLogger(__name__)
 
 
 class AgentState(TypedDict):
-    """Shared state across all agents in the graph."""
+    """Shared state across all agents in the optimization workflow."""
 
     prompt: str
     goal: str
@@ -38,6 +39,7 @@ class AgentState(TypedDict):
     project_context: Optional[str]
     error: Optional[str]
     error_status_code: Optional[int]
+    error_retry_after: Optional[float]
 
 
 class AgentResponse(BaseModel):
@@ -66,9 +68,11 @@ class BaseAgent(ABC):
             # Preserve directly injected mock clients used in unit tests.
             return self._llm
 
-        cfg = get_settings().resolve_llm_config()
+        ts = get_settings().resolve_toolkit_settings()
+        cfg = ts.llm
         key_fp = hashlib.sha256((cfg.api_key or "").encode("utf-8")).hexdigest()[:12]
-        cache_key = (cfg.provider, cfg.base_url, cfg.model, self.model_name, key_fp)
+        fb_fp = tuple((fb.provider, fb.model) for fb in ts.fallback_llms)
+        cache_key = (cfg.provider, cfg.base_url, cfg.model, self.model_name, key_fp, fb_fp)
         if self._llm is None or self._llm_cache_key != cache_key:
             self._llm = create_chat_llm(
                 model_name=self.model_name,
@@ -235,25 +239,37 @@ Respond with ONLY a valid JSON object matching this exact schema (no markdown co
 }}"""
 
     async def _invoke_and_parse(self, messages: list[dict[str, str]]) -> dict[str, Any]:
-        """Invoke the LLM and parse a JSON object, retrying once on malformed JSON."""
-        response = await self.llm.ainvoke(messages)
+        """Invoke the LLM provider and parse a JSON object, retrying once on malformed JSON."""
+        chat_messages = [ChatMessage(role=m["role"], content=m["content"]) for m in messages]
+        request = LLMRequest(
+            messages=chat_messages,
+            temperature=self.temperature,
+            response_format_json=True,
+        )
+        response = await self.llm.generate(request)
         raw_text = extract_response_text(response)
         try:
             return extract_json_object(raw_text)
         except ValueError:
             # Single repair attempt asking the model for strict JSON only
             logger.warning("%s agent received malformed JSON; attempting one repair pass", self.name)
-            repair_messages = messages + [
-                {"role": "assistant", "content": raw_text[:4000]},
-                {
-                    "role": "user",
-                    "content": (
+            repair_messages = chat_messages + [
+                ChatMessage(role="assistant", content=raw_text[:4000]),
+                ChatMessage(
+                    role="user",
+                    content=(
                         "Your previous reply was not valid JSON. Return ONLY the exact JSON object "
                         "matching the requested schema, with no extra text or unescaped quotes."
                     ),
-                },
+                ),
             ]
-            repair_response = await self.llm.ainvoke(repair_messages)
+            repair_response = await self.llm.generate(
+                LLMRequest(
+                    messages=repair_messages,
+                    temperature=self.temperature,
+                    response_format_json=True,
+                )
+            )
             return extract_json_object(extract_response_text(repair_response))
 
     async def evaluate(self, state: AgentState) -> AgentState:
@@ -284,6 +300,7 @@ Respond with ONLY a valid JSON object matching this exact schema (no markdown co
                 "optimized_prompt": normalized["optimized_prompt"],
                 "error": None,
                 "error_status_code": None,
+                "error_retry_after": None,
             }
         except ValueError as e:
             logger.warning("%s agent JSON parsing failed: %s", self.name, str(e))
@@ -297,18 +314,21 @@ Respond with ONLY a valid JSON object matching this exact schema (no markdown co
                 "optimized_prompt": prompt,
                 "error": "Invalid response format from AI model",
                 "error_status_code": 502,
+                "error_retry_after": None,
             }
-        except LLMError as e:
+        except (LLMError, ProviderError) as e:
+            classified = classify_llm_error(e)
             return {
                 **state,
                 "agent_type": self.name,
                 "score": 0,
                 "rubric_breakdown": {k: 0 for k in self.rubric_weights},
                 "rubric_weights": self.rubric_weights,
-                "feedback": e.message,
+                "feedback": classified.message,
                 "optimized_prompt": prompt,
-                "error": e.message,
-                "error_status_code": e.status_code,
+                "error": classified.message,
+                "error_status_code": classified.status_code,
+                "error_retry_after": classified.retry_after_seconds,
             }
         except Exception as e:
             classified = classify_llm_error(e)
@@ -322,4 +342,5 @@ Respond with ONLY a valid JSON object matching this exact schema (no markdown co
                 "optimized_prompt": prompt,
                 "error": classified.message,
                 "error_status_code": classified.status_code,
+                "error_retry_after": classified.retry_after_seconds,
             }

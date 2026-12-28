@@ -3,6 +3,7 @@ Prompt Routes
 API endpoints for prompt optimization, quick routing analysis, and agent listing.
 """
 import logging
+import math
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -43,7 +44,7 @@ async def optimize_prompt(
     user: Optional[ClerkUser] = Depends(get_optional_user),
     supabase: Optional[SupabaseService] = Depends(get_optional_supabase_service),
 ):
-    """Optimize a prompt using the multi-agent LangGraph workflow.
+    """Optimize a prompt using the multi-agent optimization workflow.
 
     - **Guest Mode**: No authentication or database required; results are not stored.
     - **Authenticated Mode**: Optionally grounds with project files and saves history.
@@ -83,7 +84,13 @@ async def optimize_prompt(
     # Return proper HTTP status codes when the LLM pipeline failed
     if result.get("error"):
         status_code = result.get("error_status_code") or 502
-        raise HTTPException(status_code=status_code, detail=result["error"])
+        retry_after = result.get("error_retry_after")
+        headers = (
+            {"Retry-After": str(max(1, math.ceil(retry_after)))}
+            if retry_after is not None
+            else None
+        )
+        raise HTTPException(status_code=status_code, detail=result["error"], headers=headers)
 
     # Persist history for authenticated users (best-effort, non-fatal)
     history_saved = False
