@@ -1,430 +1,384 @@
 """
 RAG Node Module
-Handles retrieval-augmented generation for prompt engineering context.
-Uses a local knowledge base with semantic chunking and keyword-based retrieval.
+Retrieves prompt engineering best practices and user project context.
+
+Retrieval strategy (honest and transparent):
+- Vector similarity search via pgvector (match_knowledge_vectors /
+  match_user_context_vectors) when an embedding provider is configured.
+- Pure-Python TF-IDF cosine similarity fallback over the local markdown
+  knowledge base and extracted project file chunks when embeddings are
+  not configured or vector search returns no matches / is unavailable.
 """
-from langchain_groq import ChatGroq
-from app.core.config import get_settings
-from app.core.supabase_client import get_supabase_service
-from typing import Optional, List, Dict
+import logging
 from pathlib import Path
 import re
-import os
-import logging
+from typing import List, Optional, Tuple
+
+from app.core.config import get_settings
+from app.core.supabase_client import SupabaseService, get_optional_supabase_service
+from app.services.embeddings import EmbeddingError, EmbeddingService, get_embedding_service
+from app.services.retrieval import TfidfIndex, assemble_within_budget
 
 logger = logging.getLogger(__name__)
 
 
 class KnowledgeChunk:
-    """Represents a chunk of knowledge from the knowledge base."""
-    def __init__(self, section: str, topic: str, content: str, keywords: List[str]):
+    """Represents a parsed section/topic chunk from the prompt engineering knowledge base."""
+
+    def __init__(self, section: str, topic: str, content: str):
         self.section = section
         self.topic = topic
-        self.content = content
-        self.keywords = keywords
-    
+        self.content = content.strip()
+
+    @property
+    def search_text(self) -> str:
+        section_clean = self.section.replace("_", " ")
+        return f"{section_clean} {self.topic} {self.content}"
+
     def to_dict(self) -> dict:
         return {
             "section": self.section,
             "topic": self.topic,
             "content": self.content,
-            "keywords": self.keywords
         }
 
 
 class PromptEngineeringKnowledgeBase:
-    """
-    Knowledge base for prompt engineering best practices.
-    Loads from markdown file and provides semantic search.
-    """
-    
-    def __init__(self):
+    """Loads prompt_engineering_kb.md and indexes chunks with TF-IDF cosine similarity."""
+
+    def __init__(self, kb_path: Optional[Path] = None):
         self.chunks: List[KnowledgeChunk] = []
-        self._load_knowledge_base()
-    
+        self._index: Optional[TfidfIndex[KnowledgeChunk]] = None
+        self._load_knowledge_base(kb_path)
+
     def _get_kb_path(self) -> Path:
-        """Get the path to the knowledge base file."""
-        # Try multiple possible locations
         possible_paths = [
             Path(__file__).parent.parent.parent / "knowledge_base" / "prompt_engineering_kb.md",
             Path("knowledge_base/prompt_engineering_kb.md"),
             Path("backend/knowledge_base/prompt_engineering_kb.md"),
         ]
-        
         for path in possible_paths:
             if path.exists():
                 return path
-        
-        # Fallback: create knowledge base directory if needed
-        kb_dir = Path(__file__).parent.parent.parent / "knowledge_base"
-        kb_dir.mkdir(exist_ok=True)
-        return kb_dir / "prompt_engineering_kb.md"
-    
-    def _load_knowledge_base(self):
-        """Load and parse the knowledge base markdown file."""
-        kb_path = self._get_kb_path()
-        
-        if not kb_path.exists():
-            logger.debug(f"Knowledge base not found at {kb_path}, using defaults")
+        return possible_paths[0]
+
+    def _load_knowledge_base(self, kb_path: Optional[Path] = None) -> None:
+        if kb_path is not None and kb_path.exists():
+            try:
+                content = kb_path.read_text(encoding="utf-8")
+                self._parse_markdown(content)
+            except Exception as e:
+                logger.warning("Error loading knowledge base (%s); using defaults", type(e).__name__)
+        else:
+            # Prefer the modernized, source-backed promptmaster knowledge references
+            try:
+                from promptmaster.knowledge.index import list_knowledge_docs
+
+                docs = list_knowledge_docs()
+                if docs:
+                    self.chunks = [
+                        KnowledgeChunk(d.category.upper(), d.title, d.content)
+                        for d in docs
+                        if d.content.strip()
+                    ]
+            except Exception as e:
+                logger.debug("promptmaster.knowledge unavailable (%s); trying legacy markdown", type(e).__name__)
+
+        if not self.chunks:
+            target = kb_path or self._get_kb_path()
+            if target.exists():
+                try:
+                    self._parse_markdown(target.read_text(encoding="utf-8"))
+                except Exception:
+                    pass
+        if not self.chunks:
             self._load_default_knowledge()
-            return
-        
-        try:
-            with open(kb_path, 'r', encoding='utf-8') as f:
-                content = f.read()
-            
-            self._parse_markdown(content)
-            logger.debug(f"Loaded {len(self.chunks)} knowledge chunks")
-        except Exception as e:
-            logger.warning(f"Error loading knowledge base: {e}, using defaults")
-            self._load_default_knowledge()
-    
-    def _parse_markdown(self, content: str):
-        """Parse markdown content into searchable chunks."""
+
+        self._index = TfidfIndex(self.chunks, text_fn=lambda c: c.search_text)
+
+    def _parse_markdown(self, content: str) -> None:
+        """Parse markdown sections and subsections without dropping headerless sections."""
         current_section = "GENERAL"
         current_topic = ""
-        current_content = []
-        
-        lines = content.split('\n')
-        
-        for line in lines:
-            # Check for section markers
-            section_match = re.match(r'^## SECTION:\s*(.+)$', line)
+        current_lines: List[str] = []
+
+        def flush():
+            nonlocal current_lines
+            body = "\n".join(line for line in current_lines if line.strip() != "---").strip()
+            if body:
+                topic = current_topic or current_section.replace("_", " ").title()
+                self.chunks.append(KnowledgeChunk(current_section, topic, body))
+            current_lines = []
+
+        for line in content.splitlines():
+            section_match = re.match(r"^##\s+SECTION:\s*(.+)$", line)
             if section_match:
-                # Save previous chunk if exists
-                if current_content and current_topic:
-                    self._add_chunk(current_section, current_topic, '\n'.join(current_content))
+                flush()
                 current_section = section_match.group(1).strip()
                 current_topic = ""
-                current_content = []
                 continue
-            
-            # Check for topic markers (### headers)
-            topic_match = re.match(r'^###\s+(?:Topic|Technique|Template|Strategy|Metric|Anti-Pattern|Agent Type|Temperature|Defense|Attack Pattern):\s*(.+)$', line)
+
+            topic_match = re.match(r"^###\s+(?:[^:]+:\s*)?(.+)$", line)
             if topic_match:
-                # Save previous chunk if exists
-                if current_content and current_topic:
-                    self._add_chunk(current_section, current_topic, '\n'.join(current_content))
+                flush()
                 current_topic = topic_match.group(1).strip()
-                current_content = []
                 continue
-            
-            # Accumulate content
-            if current_topic and line.strip():
-                current_content.append(line)
-        
-        # Don't forget the last chunk
-        if current_content and current_topic:
-            self._add_chunk(current_section, current_topic, '\n'.join(current_content))
-    
-    def _add_chunk(self, section: str, topic: str, content: str):
-        """Add a chunk with extracted keywords."""
-        keywords = self._extract_keywords(section, topic, content)
-        chunk = KnowledgeChunk(section, topic, content, keywords)
-        self.chunks.append(chunk)
-    
-    def _extract_keywords(self, section: str, topic: str, content: str) -> List[str]:
-        """Extract searchable keywords from content."""
-        keywords = []
-        
-        # Add section and topic as keywords
-        keywords.extend(section.lower().replace('_', ' ').split())
-        keywords.extend(topic.lower().split())
-        
-        # Extract key terms from content
-        content_lower = content.lower()
-        
-        # Technique-related keywords
-        technique_keywords = [
-            'zero-shot', 'one-shot', 'few-shot', 'chain-of-thought', 'cot',
-            'react', 'tree of thoughts', 'tot', 'rag', 'retrieval',
-            'meta-prompt', 'recursive', 'chaining', 'persona', 'role',
-            'constitutional', 'self-refinement', 'least-to-most'
+
+            if line.strip():
+                current_lines.append(line)
+
+        flush()
+
+    def _load_default_knowledge(self) -> None:
+        """Built-in fallback prompt engineering reference chunks."""
+        defaults = [
+            (
+                "CORE_TECHNIQUES",
+                "Zero-Shot Prompting",
+                "Present a clear task without examples for straightforward requests.",
+            ),
+            (
+                "CORE_TECHNIQUES",
+                "Few-Shot Prompting",
+                "Include 2-5 diverse input-output examples to anchor format and edge-case rules.",
+            ),
+            (
+                "CORE_TECHNIQUES",
+                "Chain-of-Thought Prompting",
+                "Ask for step-by-step reasoning on logic, debugging, math, and multi-step analysis.",
+            ),
+            (
+                "QUALITY_METRICS",
+                "Clarity",
+                "Use direct imperative verbs and avoid ambiguous pronouns or vague goals.",
+            ),
+            (
+                "QUALITY_METRICS",
+                "Specificity",
+                "Specify audience, format, constraints, length, and acceptance criteria explicitly.",
+            ),
+            (
+                "ANTI_PATTERNS",
+                "Negative Constraint Trap",
+                "State what the model should do positively rather than relying only on 'don't' instructions.",
+            ),
+            (
+                "BEST_PRACTICES_CHECKLIST",
+                "Optimization Checklist",
+                "1. Clear role 2. Specific task verb 3. Relevant context 4. Constraints 5. Output format 6. Examples 7. Clear delimiters 8. Step-by-step reasoning when complex.",
+            ),
         ]
-        
-        # Quality-related keywords
-        quality_keywords = [
-            'clarity', 'specificity', 'context', 'format', 'structure',
-            'ambiguity', 'constraint', 'example', 'output', 'input'
-        ]
-        
-        # Task-related keywords
-        task_keywords = [
-            'code', 'coding', 'debug', 'review', 'test', 'refactor',
-            'creative', 'writing', 'story', 'analysis', 'summarize',
-            'translate', 'classify', 'extract', 'generate'
-        ]
-        
-        # Agent-related keywords
-        agent_keywords = [
-            'agent', 'temperature', 'system prompt', 'user prompt',
-            'hallucination', 'security', 'injection'
-        ]
-        
-        all_keywords = technique_keywords + quality_keywords + task_keywords + agent_keywords
-        
-        for kw in all_keywords:
-            if kw in content_lower:
-                keywords.append(kw)
-        
-        return list(set(keywords))
-    
-    def _load_default_knowledge(self):
-        """Load default knowledge if file not available."""
-        default_chunks = [
-            ("CORE_TECHNIQUES", "Zero-Shot Prompting", 
-             "Presenting a task without examples. Best for straightforward tasks. Token-efficient but may have format variance."),
-            ("CORE_TECHNIQUES", "Few-Shot Prompting",
-             "Providing 3-5 examples for in-context learning. Gold standard for reliability without fine-tuning."),
-            ("CORE_TECHNIQUES", "Chain-of-Thought",
-             "Encourage intermediate reasoning steps. Essential for math, logic, debugging. Use 'Let's think step by step'."),
-            ("QUALITY_METRICS", "Clarity",
-             "Use imperative sentences. Avoid conditional clauses. Be unambiguous."),
-            ("QUALITY_METRICS", "Specificity",
-             "Define constraints: length, format, style. Use type constraints (JSON, SQL). State what NOT to do."),
-            ("ANTI_PATTERNS", "Negative Constraint Trap",
-             "LLMs struggle with negation. Instead of 'Don't write long sentences', use 'Write short sentences'."),
-            ("ANTI_PATTERNS", "Mind Reader Assumption",
-             "Avoid vague terms like 'better'. Be specific: 'more concise and professional'."),
-            ("BEST_PRACTICES", "Checklist",
-             "1. Clear role 2. Specific task verb 3. Context provided 4. Constraints defined 5. Format specified 6. Examples included 7. Delimiters used 8. CoT for complex tasks"),
-        ]
-        
-        for section, topic, content in default_chunks:
-            keywords = self._extract_keywords(section, topic, content)
-            self.chunks.append(KnowledgeChunk(section, topic, content, keywords))
-    
-    def search(self, query: str, goal: str = "", top_k: int = 5) -> List[KnowledgeChunk]:
-        """
-        Search the knowledge base for relevant chunks.
-        Uses keyword matching with scoring.
-        """
-        query_lower = (query + " " + goal).lower()
-        query_words = set(query_lower.split())
-        
-        scored_chunks = []
-        
-        for chunk in self.chunks:
-            score = 0
-            
-            # Score based on keyword matches
-            for keyword in chunk.keywords:
-                if keyword in query_lower:
-                    score += 2
-                # Partial word matching
-                for word in query_words:
-                    if word in keyword or keyword in word:
-                        score += 1
-            
-            # Boost for section relevance
-            section_lower = chunk.section.lower().replace('_', ' ')
-            for word in query_words:
-                if word in section_lower:
-                    score += 1
-            
-            # Boost for topic relevance
-            topic_lower = chunk.topic.lower()
-            for word in query_words:
-                if word in topic_lower:
-                    score += 2
-            
-            # Content word matching
-            content_lower = chunk.content.lower()
-            matching_words = sum(1 for word in query_words if word in content_lower and len(word) > 3)
-            score += matching_words * 0.5
-            
-            if score > 0:
-                scored_chunks.append((score, chunk))
-        
-        # Sort by score descending
-        scored_chunks.sort(key=lambda x: x[0], reverse=True)
-        
-        return [chunk for _, chunk in scored_chunks[:top_k]]
+        self.chunks = [KnowledgeChunk(s, t, c) for s, t, c in defaults]
+
+    def search(
+        self,
+        query: str,
+        goal: str = "",
+        top_k: int = 5,
+        min_score: float = 0.05,
+    ) -> List[KnowledgeChunk]:
+        """Search knowledge base chunks via TF-IDF cosine similarity."""
+        if not self._index:
+            return []
+        combined = f"{query} {goal}".strip()
+        results = self._index.search(combined, top_k=top_k, min_score=min_score)
+        return [chunk for chunk, _ in results]
 
 
 class RAGNode:
-    """
-    RAG Node for fetching prompt engineering documentation.
-    All agents can query this node for additional context.
-    """
-    
-    def __init__(self):
-        settings = get_settings()
-        self.llm = ChatGroq(
-            api_key=settings.groq_api_key,
-            model_name=settings.secondary_model,
-            temperature=0,
-        )
-        self.supabase = get_supabase_service()
-        self.knowledge_base = PromptEngineeringKnowledgeBase()
-    
+    """Retrieves prompt engineering KB context and user project file context."""
+
+    def __init__(
+        self,
+        knowledge_base: Optional[PromptEngineeringKnowledgeBase] = None,
+        embedding_service: Optional[EmbeddingService] = None,
+        supabase: Optional[SupabaseService] = None,
+    ):
+        self.settings = get_settings()
+        self.knowledge_base = knowledge_base or PromptEngineeringKnowledgeBase()
+        self._embedding_service = embedding_service
+        self._supabase = supabase
+
+    @property
+    def embedding_service(self) -> EmbeddingService:
+        if self._embedding_service is None:
+            self._embedding_service = get_embedding_service()
+        return self._embedding_service
+
+    @property
+    def supabase(self) -> Optional[SupabaseService]:
+        if self._supabase is None:
+            self._supabase = get_optional_supabase_service()
+        return self._supabase
+
     async def get_relevant_context(
-        self, 
-        prompt: str, 
+        self,
+        prompt: str,
         goal: str,
         agent_type: str = "general",
-        use_database: bool = False
+        use_database: bool = False,
     ) -> str:
+        """Fetch prompt engineering KB context (vector first if configured, else TF-IDF)."""
+        text, _mode = await self.get_relevant_context_with_mode(
+            prompt=prompt,
+            goal=goal,
+            agent_type=agent_type,
+            use_database=use_database,
+        )
+        return text
+
+    async def get_relevant_context_with_mode(
+        self,
+        prompt: str,
+        goal: str,
+        agent_type: str = "general",
+        use_database: bool = False,
+    ) -> Tuple[str, str]:
+        """Return (context_text, retrieval_mode) for the KB."""
+        query = f"{agent_type} {goal} {prompt}".strip()
+        budget = self.settings.max_kb_context_tokens
+
+        # Try vector search against knowledge_vectors when configured and requested
+        if use_database and self.embedding_service.is_available and self.supabase is not None:
+            try:
+                query_embedding = await self.embedding_service.embed_query(query)
+                matches = await self.supabase.search_vectors(
+                    query_embedding=query_embedding,
+                    match_threshold=self.settings.rag_match_threshold,
+                    match_count=self.settings.rag_match_count,
+                )
+                if matches:
+                    sections = []
+                    for m in matches:
+                        meta = m.get("metadata") or {}
+                        topic = meta.get("topic") or meta.get("section") or "Best Practice"
+                        body = meta.get("content") or m.get("chunk_summary") or ""
+                        if body:
+                            sections.append(f"## {topic}\n{body}")
+                    assembled = assemble_within_budget(sections, max_tokens=budget)
+                    if assembled:
+                        return assembled, "vector"
+            except (EmbeddingError, Exception) as e:
+                logger.warning("KB vector retrieval failed (%s); using TF-IDF fallback", type(e).__name__)
+
+        # TF-IDF cosine similarity fallback over local markdown KB
+        relevant_chunks = self.knowledge_base.search(prompt, goal, top_k=5)
+        agent_chunks = self.knowledge_base.search(f"{agent_type} agent optimization", "", top_k=2)
+
+        seen: set[tuple[str, str]] = set()
+        merged: list[KnowledgeChunk] = []
+        for chunk in relevant_chunks + agent_chunks:
+            key = (chunk.section, chunk.topic)
+            if key not in seen:
+                seen.add(key)
+                merged.append(chunk)
+
+        if not merged:
+            return self._get_fallback_context(), "default_tips"
+
+        sections = [f"## {c.section} - {c.topic}\n{c.content}" for c in merged]
+        assembled = assemble_within_budget(sections, max_tokens=budget)
+        return assembled or self._get_fallback_context(), "tfidf_fallback"
+
+    async def get_project_context(
+        self,
+        user_id: str,
+        project_id: str,
+        prompt: str,
+        goal: str,
+    ) -> Tuple[str, str, List[str]]:
+        """Retrieve relevant project file context.
+
+        Returns (context_text, retrieval_mode, files_used).
         """
-        Get relevant prompt engineering context.
-        
-        Args:
-            prompt: The user's prompt to analyze
-            goal: The user's stated goal
-            agent_type: Type of agent (coding, creative, analyst, general)
-            use_database: Whether to use vector search (for authenticated users)
-        
-        Returns:
-            Relevant context as a string
-        """
-        # Search knowledge base
-        relevant_chunks = self.knowledge_base.search(prompt, goal, top_k=7)
-        
-        # Also search for agent-specific tips
-        agent_chunks = self.knowledge_base.search(agent_type, "", top_k=2)
-        
-        # Combine and deduplicate
-        all_chunks = relevant_chunks + [c for c in agent_chunks if c not in relevant_chunks]
-        
-        if not all_chunks:
-            return self._get_fallback_context()
-        
-        # Build context string
-        context = "PROMPT ENGINEERING KNOWLEDGE BASE:\n\n"
-        
-        for chunk in all_chunks[:8]:  # Limit to 8 chunks to avoid context overflow
-            context += f"## {chunk.section} - {chunk.topic}\n"
-            context += f"{chunk.content}\n\n"
-        
-        return context
-    
+        if not user_id or not project_id or self.supabase is None:
+            return "", "none", []
+
+        query = f"{goal}\n{prompt}".strip()
+        budget = self.settings.max_project_context_tokens
+
+        # 1. Try pgvector similarity search if embedding provider is configured
+        if self.embedding_service.is_available:
+            try:
+                query_embedding = await self.embedding_service.embed_query(query)
+                matches = await self.supabase.search_user_context(
+                    user_id=user_id,
+                    query_embedding=query_embedding,
+                    project_id=project_id,
+                    match_threshold=self.settings.rag_match_threshold,
+                    match_count=self.settings.rag_match_count,
+                )
+                if matches:
+                    sections: list[str] = []
+                    files_used: list[str] = []
+                    for m in matches:
+                        fname = m.get("file_name") or "project_file"
+                        if fname not in files_used:
+                            files_used.append(fname)
+                        sim = m.get("similarity")
+                        sim_label = f", similarity {sim:.2f}" if isinstance(sim, (int, float)) else ""
+                        content = m.get("content_text") or ""
+                        if content.strip():
+                            sections.append(f"=== File: {fname}{sim_label} ===\n{content.strip()}")
+                    assembled = assemble_within_budget(sections, max_tokens=budget)
+                    if assembled:
+                        return assembled, "vector", files_used
+            except (EmbeddingError, Exception) as e:
+                logger.warning(
+                    "Project vector retrieval failed (%s); falling back to TF-IDF",
+                    type(e).__name__,
+                )
+
+        # 2. Fallback: extract project files and rank chunks with TF-IDF cosine similarity
+        try:
+            chunks = await self.supabase.get_project_context_chunks(user_id, project_id, query=query)
+            if not chunks:
+                return "", "none", []
+
+            index = TfidfIndex(chunks, text_fn=lambda c: f"{c['file_name']} {c['content_text']}")
+            ranked = index.search(query, top_k=self.settings.rag_match_count, min_score=0.05)
+            selected = [c for c, _ in ranked] if ranked else chunks[:2]
+
+            files_used = []
+            sections = []
+            for c in selected:
+                fname = c["file_name"]
+                if fname not in files_used:
+                    files_used.append(fname)
+                sections.append(
+                    f"=== File: {fname} (chunk {c['chunk_index'] + 1}) ===\n{c['content_text']}"
+                )
+
+            assembled = assemble_within_budget(sections, max_tokens=budget)
+            return assembled, "tfidf_fallback" if assembled else "none", files_used
+        except Exception as e:
+            logger.warning("Project context fallback failed (%s)", type(e).__name__)
+            return "", "none", []
+
     def _get_fallback_context(self) -> str:
-        """Provide fallback context if no relevant chunks found."""
-        return """PROMPT ENGINEERING BEST PRACTICES:
+        return (
+            "PROMPT ENGINEERING BEST PRACTICES:\n\n"
+            "- CLARITY: Use direct imperative verbs and avoid ambiguity.\n"
+            "- SPECIFICITY: Define constraints, audience, length, and output format.\n"
+            "- CONTEXT: Provide domain background and role framing.\n"
+            "- EXAMPLES: Add 2-3 few-shot examples when format or tone matters.\n"
+            "- STRUCTURE: Use headings, bullets, or XML delimiters for complex tasks.\n"
+            "- REASONING: Request step-by-step reasoning for debugging, math, or logic.\n"
+        )
 
-• CLARITY: Use imperative sentences. Be unambiguous. Avoid conditional clauses.
-
-• SPECIFICITY: Define constraints clearly - length, format, style. Specify output format (JSON, Markdown).
-
-• CONTEXT: Provide necessary background. Define the role ("You are an expert...").
-
-• EXAMPLES: Include 2-3 examples for complex tasks (few-shot prompting).
-
-• STRUCTURE: Use bullet points, numbered lists, or XML tags for complex prompts.
-
-• CHAIN-OF-THOUGHT: For reasoning tasks, add "Let's think step by step".
-
-• AVOID NEGATION: Instead of "Don't do X", say "Do Y instead".
-
-• FORMAT OUTPUT: Explicitly define expected output structure.
-"""
-    
     async def get_technique_info(self, technique_name: str) -> str:
-        """Get detailed information about a specific prompting technique."""
         chunks = self.knowledge_base.search(technique_name, "", top_k=3)
-        
         if not chunks:
             return f"No specific information found for technique: {technique_name}"
-        
-        result = f"Information about {technique_name}:\n\n"
-        for chunk in chunks:
-            result += f"{chunk.content}\n\n"
-        
-        return result
-    
-    async def get_agent_optimization_tips(self, agent_type: str) -> str:
-        """Get optimization tips for a specific agent type."""
-        # Search for agent-specific content
-        queries = [agent_type, f"{agent_type} agent", f"{agent_type} optimization"]
-        
-        all_chunks = []
-        for query in queries:
-            chunks = self.knowledge_base.search(query, "", top_k=2)
-            all_chunks.extend([c for c in chunks if c not in all_chunks])
-        
-        if not all_chunks:
-            return self._get_default_agent_tips(agent_type)
-        
-        result = f"Optimization tips for {agent_type} agents:\n\n"
-        for chunk in all_chunks[:4]:
-            result += f"### {chunk.topic}\n{chunk.content}\n\n"
-        
-        return result
-    
-    def _get_default_agent_tips(self, agent_type: str) -> str:
-        """Default tips by agent type."""
-        tips = {
-            "coding": """Coding Agent Tips:
-• Use low temperature (0.0-0.2) for deterministic output
-• Enable Chain-of-Thought for debugging
-• Provide file context and library definitions
-• Specify language and framework explicitly
-• Request code-only output without explanations""",
-            
-            "creative": """Creative Agent Tips:
-• Use higher temperature (0.7-1.0) for varied output
-• Provide style references and persona
-• Include world-building context
-• Avoid clichés explicitly
-• Focus on sensory details and emotional resonance""",
-            
-            "analyst": """Analyst Agent Tips:
-• Use medium temperature (0.2-0.4)
-• Require step-by-step reasoning
-• Demand citations for claims
-• Provide data schemas and context
-• Handle missing data gracefully""",
-            
-            "general": """General Agent Tips:
-• Use balanced temperature (0.5)
-• Include intent classification
-• Provide clear task verbs
-• Define output format explicitly
-• Use examples when possible"""
-        }
-        
-        return tips.get(agent_type, tips["general"])
-    
-    async def search_knowledge_base(
-        self,
-        query: str,
-        match_count: int = 5
-    ) -> List[dict]:
-        """
-        Search the knowledge base for relevant documents.
-        
-        Args:
-            query: Search query
-            match_count: Number of results to return
-        
-        Returns:
-            List of matching documents with content and metadata
-        """
+        return "\n\n".join(c.content for c in chunks)
+
+    async def search_knowledge_base(self, query: str, match_count: int = 5) -> List[dict]:
         chunks = self.knowledge_base.search(query, "", top_k=match_count)
-        return [chunk.to_dict() for chunk in chunks]
-    
-    def get_all_techniques(self) -> List[str]:
-        """Get a list of all available prompting techniques."""
-        techniques = []
-        for chunk in self.knowledge_base.chunks:
-            if "TECHNIQUE" in chunk.section or "Technique:" in chunk.topic:
-                techniques.append(chunk.topic)
-        return list(set(techniques))
-    
-    def get_anti_patterns(self) -> List[dict]:
-        """Get all anti-patterns to avoid."""
-        anti_patterns = []
-        for chunk in self.knowledge_base.chunks:
-            if "ANTI_PATTERN" in chunk.section:
-                anti_patterns.append({
-                    "name": chunk.topic,
-                    "description": chunk.content
-                })
-        return anti_patterns
+        return [c.to_dict() for c in chunks]
 
 
-# Singleton
-_rag_node = None
+# Singleton management
+_rag_node: Optional[RAGNode] = None
 
 
 def get_rag_node() -> RAGNode:
@@ -433,3 +387,9 @@ def get_rag_node() -> RAGNode:
     if _rag_node is None:
         _rag_node = RAGNode()
     return _rag_node
+
+
+def reset_rag_node() -> None:
+    """Reset the RAG node singleton (useful for tests)."""
+    global _rag_node
+    _rag_node = None

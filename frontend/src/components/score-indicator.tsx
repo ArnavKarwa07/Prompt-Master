@@ -1,7 +1,5 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { motion } from "framer-motion";
 import { cn } from "@/lib/utils";
 import { TrendingUp, Award, AlertCircle } from "lucide-react";
 
@@ -11,27 +9,16 @@ interface ScoreIndicatorProps {
   size?: "sm" | "md" | "lg";
 }
 
-function getScoreColor(score: number): string {
-  if (score >= 80) return "text-green-500";
-  if (score >= 60) return "text-yellow-500";
-  if (score >= 40) return "text-orange-500";
-  return "text-red-500";
-}
-
-function getScoreGradient(score: number): string {
-  if (score >= 80) return "from-green-500 to-emerald-500";
-  if (score >= 60) return "from-yellow-500 to-orange-500";
-  if (score >= 40) return "from-orange-500 to-red-500";
-  return "from-red-500 to-rose-500";
-}
-
-function getScoreLabel(score: number): string {
-  if (score >= 90) return "Excellent";
-  if (score >= 80) return "Great";
-  if (score >= 70) return "Good";
-  if (score >= 60) return "Fair";
-  if (score >= 40) return "Needs Work";
-  return "Poor";
+function getScoreStyle(score: number): {
+  bg: string;
+  label: string;
+} {
+  if (score >= 90) return { bg: "bg-[#ffd731]", label: "Excellent" };
+  if (score >= 80) return { bg: "bg-[#ffd731]", label: "Great" };
+  if (score >= 70) return { bg: "bg-[#e9ccff]", label: "Good" };
+  if (score >= 60) return { bg: "bg-[#e9ccff]", label: "Fair" };
+  if (score >= 40) return { bg: "bg-[#fb4903]", label: "Needs Work" };
+  return { bg: "bg-[#fb4903]", label: "Poor" };
 }
 
 function ScoreIcon({
@@ -41,9 +28,10 @@ function ScoreIcon({
   score: number;
   className?: string;
 }) {
-  if (score >= 80) return <Award className={className} />;
-  if (score >= 60) return <TrendingUp className={className} />;
-  return <AlertCircle className={className} />;
+  if (score >= 80) return <Award className={className} aria-hidden="true" />;
+  if (score >= 60)
+    return <TrendingUp className={className} aria-hidden="true" />;
+  return <AlertCircle className={className} aria-hidden="true" />;
 }
 
 export function ScoreIndicator({
@@ -51,106 +39,106 @@ export function ScoreIndicator({
   className,
   size = "md",
 }: ScoreIndicatorProps) {
-  const [displayScore, setDisplayScore] = useState(0);
-
-  useEffect(() => {
-    const duration = 1000;
-    const steps = 60;
-    const increment = score / steps;
-    let current = 0;
-
-    const timer = setInterval(() => {
-      current += increment;
-      if (current >= score) {
-        setDisplayScore(score);
-        clearInterval(timer);
-      } else {
-        setDisplayScore(Math.floor(current));
-      }
-    }, duration / steps);
-
-    return () => clearInterval(timer);
-  }, [score]);
-
-  const circumference = 2 * Math.PI * 45;
-  const offset = circumference - (displayScore / 100) * circumference;
+  const clamped = Math.max(0, Math.min(100, Math.round(score)));
+  const circumference = 2 * Math.PI * 42;
+  const offset = circumference - (clamped / 100) * circumference;
+  const style = getScoreStyle(clamped);
 
   const sizes = {
-    sm: { container: "w-24 h-24", text: "text-xl", label: "text-xs" },
-    md: { container: "w-32 h-32", text: "text-3xl", label: "text-sm" },
-    lg: { container: "w-40 h-40", text: "text-4xl", label: "text-base" },
+    sm: {
+      container: "w-24 h-24",
+      text: "text-2xl",
+      sub: "text-xs",
+      label: "text-xs",
+    },
+    md: {
+      container: "w-32 h-32",
+      text: "text-3xl",
+      sub: "text-xs",
+      label: "text-sm",
+    },
+    lg: {
+      container: "w-36 h-36",
+      text: "text-4xl",
+      sub: "text-xs",
+      label: "text-sm",
+    },
   };
 
   return (
-    <div className={cn("flex flex-col items-center gap-3", className)}>
-      <div className={cn("relative", sizes[size].container)}>
-        {/* Background circle */}
-        <svg className="absolute inset-0 -rotate-90" viewBox="0 0 100 100">
+    <div
+      className={cn("flex flex-col items-center gap-3", className)}
+      role="status"
+      aria-label={`Prompt score ${clamped} out of 100, ${style.label}`}
+    >
+      <div
+        className={cn(
+          "relative rounded-full border border-black flex items-center justify-center",
+          style.bg,
+          sizes[size].container
+        )}
+      >
+        {/* Flat track + progress ring */}
+        <svg
+          className="absolute inset-0 -rotate-90 p-1.5"
+          viewBox="0 0 100 100"
+          aria-hidden="true"
+        >
           <circle
             cx="50"
             cy="50"
-            r="45"
+            r="42"
             fill="none"
-            stroke="currentColor"
-            strokeWidth="8"
-            className="text-muted/20"
+            stroke="#000000"
+            strokeOpacity="0.16"
+            strokeWidth="6"
           />
-        </svg>
-
-        {/* Animated progress circle */}
-        <svg className="absolute inset-0 -rotate-90" viewBox="0 0 100 100">
-          <motion.circle
+          <circle
             cx="50"
             cy="50"
-            r="45"
+            r="42"
             fill="none"
-            strokeWidth="8"
+            stroke="#000000"
+            strokeWidth="6"
             strokeLinecap="round"
-            className={cn("stroke-current", getScoreColor(score))}
-            initial={{ strokeDashoffset: circumference }}
-            animate={{ strokeDashoffset: offset }}
-            transition={{ duration: 1, ease: "easeOut" }}
+            className="transition-[stroke-dashoffset] duration-300 ease-out motion-reduce:transition-none"
             style={{
               strokeDasharray: circumference,
+              strokeDashoffset: offset,
             }}
           />
         </svg>
 
-        {/* Center content */}
-        <div className="absolute inset-0 flex flex-col items-center justify-center">
-          <motion.div
-            initial={{ scale: 0 }}
-            animate={{ scale: 1 }}
-            transition={{ delay: 0.3, type: "spring" }}
+        {/* Numeric readout */}
+        <div className="relative flex flex-col items-center justify-center text-black">
+          <span
             className={cn(
-              "font-bold tabular-nums",
-              sizes[size].text,
-              getScoreColor(score)
+              "font-bold leading-none tabular-nums tracking-tight",
+              sizes[size].text
             )}
           >
-            {displayScore}
-          </motion.div>
-          <div className="text-xs text-muted-foreground">/ 100</div>
+            {clamped}
+          </span>
+          <span
+            className={cn(
+              "font-semibold tabular-nums text-black/75 mt-0.5",
+              sizes[size].sub
+            )}
+          >
+            / 100
+          </span>
         </div>
-
-        {/* Glow effect */}
-        <div
-          className={cn(
-            "absolute inset-0 rounded-full blur-xl opacity-30",
-            `bg-gradient-to-br ${getScoreGradient(score)}`
-          )}
-        />
       </div>
 
-      <div className="flex items-center gap-2">
-        <ScoreIcon
-          className={cn("w-4 h-4", getScoreColor(score))}
-          score={score}
-        />
-        <span className={cn("font-medium", sizes[size].label)}>
-          {getScoreLabel(score)}
-        </span>
-      </div>
+      <span
+        className={cn(
+          "slush-badge inline-flex items-center gap-1.5 rounded-full border border-black bg-white px-3.5 py-1 font-semibold text-black whitespace-nowrap",
+          sizes[size].label
+        )}
+      >
+        <ScoreIcon className="w-4 h-4 shrink-0" score={clamped} />
+        <span>{style.label}</span>
+      </span>
     </div>
   );
 }

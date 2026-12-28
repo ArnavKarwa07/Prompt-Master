@@ -1,0 +1,20 @@
+# OpenAI Codex CLI configuration (~/.codex/config.toml or .codex/config.toml)
+# Local stdio transport (works without remote auth or Supabase/Clerk)
+[mcp_servers.prompt_master]
+command = "python"
+args = ["-m", "promptmaster.mcp_server", "--transport", "stdio"]
+cwd = "/ABSOLUTE/PATH/TO/Prompt-Master/backend"
+
+# Optional LLM provider credentials (omit for deterministic-only tools)
+[mcp_servers.prompt_master.env]
+LLM_PROVIDER = "gemini"
+LLM_MODEL = "gemini-3.5-flash-lite"
+# Groq alternative (Aug 2026: Llama 3.1/3.3 free tier retired):
+# LLM_PROVIDER = "groq"
+# LLM_MODEL = "openai/gpt-oss-120b"
+# Set GEMINI_API_KEY / LLM_API_KEY in your shell environment rather than hardcoding here.
+
+# Remote Streamable HTTP alternative:
+# [mcp_servers.prompt_master_remote]
+# url = "https://your-mcp-host.example.com/mcp"
+# bearer_token_env_var = "PROMPT_MASTER_MCP_TOKEN"

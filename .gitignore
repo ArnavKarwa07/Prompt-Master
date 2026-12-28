@@ -14,9 +14,19 @@ Desktop.ini
 .env
 .env.*
 !.env.example
-!.env.local
+
+# Keys and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Clerk local config (can include secrets)
+**/.clerk/
 
 # Backend (Python/FastAPI)
+venv/
+.venv/
 backend/venv/
 backend/.venv/
 backend/**/__pycache__/

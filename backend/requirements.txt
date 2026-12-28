@@ -1,35 +1,38 @@
-# FastAPI Backend Dependencies
+# Prompt Master Backend & Toolkit Dependencies
+# Core FastAPI Web Backend
 fastapi==0.115.0
 uvicorn[standard]==0.32.1
-python-multipart==0.0.20
-python-dotenv==1.0.1
+python-multipart==0.0.37
+python-dotenv==1.2.5
 
-# LangChain & LangGraph for Multi-Agent Orchestration
+# Official MCP Python SDK v2 (stdio + Streamable HTTP)
+mcp==2.4.1
+sse-starlette==3.0.3
+
+# LangChain & LangGraph (legacy /api/v1/prompts/optimize workflow)
 langchain==0.3.13
 langgraph==0.2.55
 langchain-groq==0.2.1
 langchain-openai==0.2.14
 langchain-community==0.3.13
 
-# Supabase & Vector Storage
-supabase==2.10.0
+# Supabase (optional; only required for authenticated web workspace features)
+supabase==2.34.3
 pgvector==0.3.6
 
-# Auth
-pyjwt[crypto]==2.9.0
-# Render build failed because supabase 2.10.0 requires httpx<0.28
+# Auth (2.10.1+ satisfies both Clerk JWKS verification and mcp 2.4.1)
+pyjwt[crypto]>=2.10.1
 httpx==0.27.2
 
 # Rate Limiting
 slowapi==0.1.9
 
-# File Processing
+# File Processing (web project context uploads)
 pypdf>=4.0.1
 python-docx>=1.1.0
 tiktoken>=0.6.0
 
 # Utilities
-pydantic>=2.6.1
+pydantic>=2.12.0
 pydantic-settings>=2.1.0
 aiofiles>=23.2.1
-

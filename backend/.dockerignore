@@ -1,23 +1,54 @@
-__pycache__
-*.pyc
+# Python bytecode and caches
+**/__pycache__/
+*.py[cod]
 *.pyo
 *.pyd
 .Python
-env
-venv
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+env/
+venv/
+.venv/
+
+# Secrets, local env files, and keys
 .env
-.env.local
-*.log
-.git
+.env*
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+
+# Version control and IDE metadata
+.git/
 .gitignore
-README.md
+.vscode/
+.idea/
 .DS_Store
+Thumbs.db
+*.log
+
+# Tests, tooling caches, and local databases
+tests/
+test_*.py
+pytest.ini
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 *.sqlite
 *.db
-.pytest_cache
-.coverage
-htmlcov
-dist
-build
-*.egg-info
-node_modules
+
+# Non-runtime deployment and documentation files
+Dockerfile
+.dockerignore
+render.yaml
+Procfile
+runtime.txt
+README.md
+scripts/
+node_modules/

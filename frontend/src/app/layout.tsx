@@ -1,28 +1,51 @@
 import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
+import Script from "next/script";
+import { Antonio, Inter, JetBrains_Mono } from "next/font/google";
 import { ClerkProvider } from "@clerk/nextjs";
 import { Toaster } from "sonner";
 import { ErrorBoundary } from "@/components/error-boundary";
 import { BackendGate } from "@/components/backend-gate";
+import { ClerkStatusProvider } from "@/components/clerk-status";
+import { isClerkServerConfigured } from "@/lib/auth-config";
 import "./globals.css";
 
-const geistSans = Geist({
-  variable: "--font-geist-sans",
+export const dynamic = "force-dynamic";
+
+const antonio = Antonio({
+  variable: "--font-antonio",
   subsets: ["latin"],
+  weight: ["700"],
 });
 
-const geistMono = Geist_Mono({
-  variable: "--font-geist-mono",
+const inter = Inter({
+  variable: "--font-inter",
   subsets: ["latin"],
+  weight: ["400", "500", "600", "700"],
+});
+
+const jetbrainsMono = JetBrains_Mono({
+  variable: "--font-jetbrains-mono",
+  subsets: ["latin"],
+  weight: ["400", "500", "700"],
 });
 
 export const metadata: Metadata = {
-  title: "Prompt Master - AI Prompt Optimizer",
-  description: "Multi-Agent Prompt Reviewer & Optimizer",
+  title: {
+    default: "Prompt Master — Prompt Engineering Toolkit",
+    template: "%s | Prompt Master",
+  },
+  description:
+    "Write, lint, evaluate, compare, and test LLM prompts using one shared engine across the web workbench, MCP server, Agent Skill, and CLI.",
   icons: {
     icon: "/favicon.ico",
     shortcut: "/favicon.ico",
     apple: "/favicon.ico",
+  },
+  openGraph: {
+    title: "Prompt Master — Prompt Engineering Toolkit",
+    description:
+      "Write, check, score, compare, and ship sharper LLM prompts from one toolkit across the web, MCP, and CLI.",
+    type: "website",
   },
 };
 
@@ -31,36 +54,56 @@ export default function RootLayout({
 }: Readonly<{
   children: React.ReactNode;
 }>) {
-  return (
-    <ClerkProvider>
-      <html lang="en" className="dark">
-        <head>
-          <link rel="icon" href="/favicon.ico" />
-          {/* Google tag (gtag.js) - placed immediately after <head> */}
-          <script
-            async
-            src="https://www.googletagmanager.com/gtag/js?id=G-1M7VGBTNWX"
-          />
-          <script
-            dangerouslySetInnerHTML={{
-              __html: `
-                window.dataLayer = window.dataLayer || [];
-                function gtag(){dataLayer.push(arguments);}
-                gtag('js', new Date());
-                gtag('config', 'G-1M7VGBTNWX');
-              `,
-            }}
-          />
-        </head>
-        <body
-          className={`${geistSans.variable} ${geistMono.variable} antialiased min-h-screen bg-background`}
-        >
+  const rawGaId = process.env.NEXT_PUBLIC_GA_ID;
+  const gaId = rawGaId && /^G-[A-Z0-9]+$/i.test(rawGaId) ? rawGaId : null;
+  const clerkEnabled = isClerkServerConfigured();
+
+  const html = (
+    <html
+      lang="en"
+      className={`${antonio.variable} ${inter.variable} ${jetbrainsMono.variable}`}
+    >
+      <head>
+        <link rel="icon" href="/favicon.ico" />
+      </head>
+      <body className="font-sans antialiased min-h-[100svh] bg-[#ffffff] text-[#000000]">
+        {gaId && (
+          <>
+            <Script
+              src={`https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(gaId)}`}
+              strategy="afterInteractive"
+            />
+            <Script id="google-analytics" strategy="afterInteractive">
+              {`window.dataLayer = window.dataLayer || [];
+function gtag(){dataLayer.push(arguments);}
+gtag('js', new Date());
+gtag('config', ${JSON.stringify(gaId)});`}
+            </Script>
+          </>
+        )}
+        <ClerkStatusProvider enabled={clerkEnabled}>
           <ErrorBoundary>
             <BackendGate>{children}</BackendGate>
           </ErrorBoundary>
-          <Toaster position="top-right" theme="dark" richColors />
-        </body>
-      </html>
-    </ClerkProvider>
+        </ClerkStatusProvider>
+        <Toaster
+          position="top-right"
+          theme="light"
+          closeButton
+          toastOptions={{
+            duration: 4500,
+            style: {
+              background: "#ffffff",
+              border: "1px solid #000000",
+              borderRadius: "20px",
+              color: "#000000",
+              boxShadow: "none",
+            },
+          }}
+        />
+      </body>
+    </html>
   );
+
+  return clerkEnabled ? <ClerkProvider>{html}</ClerkProvider> : html;
 }

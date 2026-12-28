@@ -1,22 +1,87 @@
 services:
   - type: web
     name: prompt-master-backend
-    env: python
+    runtime: python
     plan: free
     region: oregon
     rootDir: backend
+    # Uses requirements.txt rather than `pip install .` because backend/pyproject.toml
+    # references `readme = "../README.md"` (outside rootDir: backend).
     buildCommand: pip install --no-cache-dir -r requirements.txt
-    startCommand: bash -c "uvicorn app.main:app --host 0.0.0.0 --port $PORT"
+    startCommand: sh -c "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers"
+    healthCheckPath: /health
     envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.0"
+      - key: DEBUG
+        value: "false"
+      - key: RATE_LIMIT_ENABLED
+        value: "true"
+      # Exact env var read by app/core/config.py (comma-separated frontend origins, no wildcards).
+      # WARNING: app/core/config.py defaults still include localhost origins even when DEBUG=false;
+      # always override CORS_ORIGINS explicitly with your exact staging/production frontend origin(s).
+      - key: CORS_ORIGINS
+        sync: false
+      # Recommended free-tier LLM default: Google Gemini (AI Studio)
+      # Provide an AIza... API key (NOT a Google Cloud Project ID) in GEMINI_API_KEY.
+      # Privacy note: AI Studio free tier may use prompts to improve Google models.
+      - key: LLM_PROVIDER
+        value: gemini
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: LLM_MODEL
+        value: gemini-3.5-flash-lite
+      # Optional Groq fallback (retired Llama 3.1/3.3 free tier in Aug 2026).
+      # To switch, set LLM_PROVIDER=groq, LLM_MODEL=openai/gpt-oss-120b, and provide GROQ_API_KEY.
       - key: GROQ_API_KEY
         sync: false
+      - key: PRIMARY_MODEL
+        value: openai/gpt-oss-120b
+      - key: SECONDARY_MODEL
+        value: openai/gpt-oss-20b
+      # Optional Supabase (authenticated web workspace features only)
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_ANON_KEY
         sync: false
       - key: SUPABASE_SERVICE_KEY
         sync: false
+      # Optional Clerk Auth (protected web API routes only)
       - key: CLERK_SECRET_KEY
         sync: false
       - key: CLERK_JWKS_URL
         sync: false
+      - key: CLERK_ISSUER
+        sync: false
+      # Optional embeddings for project file pgvector RAG (falls back to TF-IDF when unset)
+      - key: EMBEDDING_PROVIDER
+        value: auto
+      - key: EMBEDDING_API_KEY
+        sync: false
+      - key: EMBEDDING_BASE_URL
+        value: https://api.openai.com/v1
+      - key: EMBEDDING_MODEL
+        value: text-embedding-3-small
+
+  # Optional standalone remote Streamable HTTP MCP service (uncomment to provision):
+  # - type: web
+  #   name: prompt-master-mcp
+  #   runtime: python
+  #   plan: free
+  #   region: oregon
+  #   rootDir: backend
+  #   buildCommand: pip install --no-cache-dir -r requirements.txt
+  #   startCommand: sh -c "exec python -m promptmaster.mcp_server --transport streamable-http --host 0.0.0.0 --port ${PORT:-8001} --path /mcp"
+  #   healthCheckPath: /health
+  #   envVars:
+  #     - key: PYTHON_VERSION
+  #       value: "3.11.0"
+  #     # Required to protect /mcp with Bearer auth in remote HTTP deployments
+  #     - key: MCP_AUTH_TOKEN
+  #       sync: false
+  #     - key: LLM_PROVIDER
+  #       value: gemini
+  #     - key: GEMINI_API_KEY
+  #       sync: false
+  #     - key: LLM_MODEL
+  #       value: gemini-3.5-flash-lite

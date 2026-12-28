@@ -56,8 +56,13 @@ WITH (lists = 100);
 -- RLS Policy for user_context_vectors
 ALTER TABLE user_context_vectors ENABLE ROW LEVEL SECURITY;
 
+DROP POLICY IF EXISTS "Service role full access on user_context_vectors" ON user_context_vectors;
 CREATE POLICY "Service role full access on user_context_vectors" ON user_context_vectors
     FOR ALL USING (auth.role() = 'service_role');
+
+DROP POLICY IF EXISTS "Users can manage own context vectors" ON user_context_vectors;
+CREATE POLICY "Users can manage own context vectors" ON user_context_vectors
+    FOR ALL USING (user_id = auth.uid()) WITH CHECK (user_id = auth.uid());
 
 -- =====================================================
 -- VECTOR SIMILARITY SEARCH FUNCTION FOR USER CONTEXT
@@ -115,5 +120,19 @@ CREATE INDEX IF NOT EXISTS idx_user_analytics_user_id ON user_analytics(user_id)
 -- RLS Policy
 ALTER TABLE user_analytics ENABLE ROW LEVEL SECURITY;
 
+DROP POLICY IF EXISTS "Service role full access on user_analytics" ON user_analytics;
 CREATE POLICY "Service role full access on user_analytics" ON user_analytics
     FOR ALL USING (auth.role() = 'service_role');
+
+DROP POLICY IF EXISTS "Users can view own analytics" ON user_analytics;
+CREATE POLICY "Users can view own analytics" ON user_analytics
+    FOR SELECT USING (user_id = auth.uid());
+
+-- Allow direct user-owned prompt_history rows (where project_id may be NULL)
+DROP POLICY IF EXISTS "Users can view own prompt history v2" ON prompt_history;
+CREATE POLICY "Users can view own prompt history v2" ON prompt_history
+    FOR SELECT USING (user_id = auth.uid());
+
+DROP POLICY IF EXISTS "Users can create prompt history v2" ON prompt_history;
+CREATE POLICY "Users can create prompt history v2" ON prompt_history
+    FOR INSERT WITH CHECK (user_id = auth.uid());

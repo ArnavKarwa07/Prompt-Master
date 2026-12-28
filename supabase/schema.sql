@@ -132,6 +132,7 @@ ALTER TABLE users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
 ALTER TABLE prompt_history ENABLE ROW LEVEL SECURITY;
 ALTER TABLE project_context ENABLE ROW LEVEL SECURITY;
+ALTER TABLE knowledge_vectors ENABLE ROW LEVEL SECURITY;
 
 -- =====================================================
 -- SERVICE ROLE BYPASS POLICIES
@@ -195,6 +196,11 @@ CREATE POLICY "Users can view own project context" ON project_context
 
 CREATE POLICY "Users can create project context" ON project_context
     FOR INSERT WITH CHECK (
+        project_id IN (SELECT id FROM projects WHERE user_id = auth.uid())
+    );
+
+CREATE POLICY "Users can delete own project context" ON project_context
+    FOR DELETE USING (
         project_id IN (SELECT id FROM projects WHERE user_id = auth.uid())
     );
 

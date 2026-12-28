@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "prompt-master": {
+      "type": "stdio",
+      "command": "python",
+      "args": ["-m", "promptmaster.mcp_server", "--transport", "stdio"],
+      "cwd": "/ABSOLUTE/PATH/TO/Prompt-Master/backend",
+      "env": {
+        "LLM_PROVIDER": "${LLM_PROVIDER}",
+        "LLM_API_KEY": "${LLM_API_KEY}",
+        "LLM_MODEL": "${LLM_MODEL}"
+      }
+    }
+  }
+}

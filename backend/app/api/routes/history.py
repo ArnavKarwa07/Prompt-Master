@@ -2,16 +2,15 @@
 History Routes
 API endpoints for prompt history (authenticated users).
 """
-from fastapi import APIRouter, Depends, HTTPException
-from typing import Optional
 import logging
+from typing import Optional
 
-from app.api.models import (
-    PromptHistoryResponse,
-    PromptHistoryItem
-)
-from app.core.auth import get_current_user, ClerkUser
-from app.core.supabase_client import get_supabase_service, SupabaseService
+from fastapi import APIRouter, Depends, HTTPException, Query
+
+from app.api.models import PromptHistoryItem, PromptHistoryResponse
+from app.core.auth import ClerkUser, clerk_user_id_to_uuid, get_current_user
+from app.core.security import validate_uuid
+from app.core.supabase_client import SupabaseService, get_supabase_service
 
 logger = logging.getLogger(__name__)
 
@@ -20,45 +19,49 @@ router = APIRouter(prefix="/history", tags=["history"])
 
 @router.get("", response_model=PromptHistoryResponse)
 async def get_user_history(
-    limit: int = 10,
-    project_id: Optional[str] = None,
+    limit: int = Query(default=10, ge=1, le=100),
+    project_id: Optional[str] = Query(default=None),
     user: ClerkUser = Depends(get_current_user),
-    supabase: SupabaseService = Depends(get_supabase_service)
+    supabase: SupabaseService = Depends(get_supabase_service),
 ):
-    """
-    Get prompt history for the current user.
-    
-    Args:
-        limit: Maximum number of history items to return
-        project_id: Optional project ID to filter by. If not provided, returns global history.
-    
-    Returns the most recent prompts optimized by this user, ordered by date.
-    Includes project name if the prompt was associated with a project.
-    """
+    """Get prompt history for the authenticated user, optionally filtered by project."""
     try:
-        # Try v2 method first (direct user_id), fall back to v1 (join via projects)
+        validated_project_id: Optional[str] = None
+        if project_id:
+            validated_project_id = validate_uuid(project_id, field_name="project_id")
+            project = await supabase.get_project(validated_project_id)
+            if not project:
+                raise HTTPException(status_code=404, detail="Project not found")
+            if project.get("user_id") != clerk_user_id_to_uuid(user.id):
+                raise HTTPException(status_code=403, detail="Access denied")
+
         try:
-            history = await supabase.get_user_prompt_history_v2(user.id, limit, project_id)
+            history = await supabase.get_user_prompt_history_v2(
+                user.id, limit, validated_project_id
+            )
         except Exception as e:
-            # If user_id column doesn't exist, fall back to v1 method
             if "user_id does not exist" in str(e):
                 raw_history = await supabase.get_user_prompt_history(user.id, limit)
-                # Flatten v1 response format
                 history = []
                 for h in raw_history:
-                    # Skip if project_id filter is set and doesn't match
-                    if project_id and h.get("project_id") != project_id:
+                    if validated_project_id and h.get("project_id") != validated_project_id:
                         continue
-                    item = {
-                        "id": h["id"],
-                        "prompt_text": h["prompt_text"],
-                        "optimized_prompt": h.get("optimized_prompt"),
-                        "agent_used": h["agent_used"],
-                        "score": h["score"],
-                        "created_at": h.get("created_at"),
-                        "project_name": h.get("projects", {}).get("name") if h.get("projects") else None
-                    }
-                    history.append(item)
+                    projects_obj = h.get("projects")
+                    history.append(
+                        {
+                            "id": h["id"],
+                            "prompt_text": h["prompt_text"],
+                            "optimized_prompt": h.get("optimized_prompt"),
+                            "agent_used": h["agent_used"],
+                            "score": h["score"],
+                            "created_at": h.get("created_at"),
+                            "project_name": (
+                                projects_obj.get("name")
+                                if isinstance(projects_obj, dict)
+                                else None
+                            ),
+                        }
+                    )
             else:
                 raise
 
@@ -71,20 +74,16 @@ async def get_user_history(
                     score=h["score"],
                     optimized_prompt=h.get("optimized_prompt"),
                     created_at=h.get("created_at"),
-                    project_name=h.get("project_name")
+                    project_name=h.get("project_name"),
                 )
                 for h in history
             ]
         )
-    except ValueError as e:
-        logger.error(f"Supabase configuration error: {str(e)}")
-        raise HTTPException(
-            status_code=500,
-            detail="Database configuration error. Please check server logs."
-        )
+    except HTTPException:
+        raise
+    except ValueError:
+        logger.error("Supabase configuration error while retrieving history")
+        raise HTTPException(status_code=500, detail="Database configuration error.")
     except Exception as e:
-        logger.error(f"Error getting prompt history for user {user.id}: {str(e)}")
-        raise HTTPException(
-            status_code=500,
-            detail="Failed to retrieve prompt history"
-        )
+        logger.error("Error getting prompt history (%s)", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Failed to retrieve prompt history")

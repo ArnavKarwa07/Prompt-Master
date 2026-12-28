@@ -1,170 +1,348 @@
 """
 File Ingestion Service
-Handles file processing, text extraction, and embedding generation.
-Stores only vectors + metadata in DB, raw files in Supabase Storage.
+Handles validation, text extraction, token-based chunking with overlap,
+embedding generation, and storage in Supabase Storage / pgvector.
 """
-import tiktoken
-from typing import AsyncGenerator
-from pypdf import PdfReader
-from docx import Document
 import io
+import logging
+from pathlib import Path
+from typing import Optional
+import zipfile
+
+from docx import Document
+from pypdf import PdfReader
+from pypdf.errors import PdfReadError
 
 from app.core.config import get_settings
-from app.core.supabase_client import get_supabase_service
+from app.core.security import sanitize_filename
+from app.core.supabase_client import SupabaseService, get_supabase_service
+from app.services.embeddings import EmbeddingError, EmbeddingService, get_embedding_service
+from app.services.retrieval import _get_encoding
+
+logger = logging.getLogger(__name__)
+
+TEXT_EXTENSIONS = frozenset({
+    ".txt", ".md", ".csv", ".json", ".py", ".js", ".ts",
+    ".tsx", ".jsx", ".html", ".css", ".sql", ".yaml", ".yml", ".xml",
+})
+BINARY_DOC_EXTENSIONS = frozenset({".pdf", ".docx"})
+SUPPORTED_EXTENSIONS = TEXT_EXTENSIONS | BINARY_DOC_EXTENSIONS
 
 
 class FileIngestionService:
-    """
-    Service for processing uploaded files.
-    Implements lean storage strategy - no raw text in DB.
-    """
-    
-    SUPPORTED_EXTENSIONS = {'.txt', '.pdf', '.docx', '.md'}
-    
-    def __init__(self):
+    """Service for validating, extracting, chunking, and indexing uploaded context files."""
+
+    SUPPORTED_EXTENSIONS = SUPPORTED_EXTENSIONS
+
+    def __init__(
+        self,
+        supabase: Optional[SupabaseService] = None,
+        embedding_service: Optional[EmbeddingService] = None,
+    ):
         self.settings = get_settings()
-        self.supabase = get_supabase_service()
-        self.tokenizer = tiktoken.get_encoding("cl100k_base")
-    
+        self._supabase = supabase
+        self._embedding_service = embedding_service
+
+    @property
+    def supabase(self) -> SupabaseService:
+        if self._supabase is None:
+            self._supabase = get_supabase_service()
+        return self._supabase
+
+    @property
+    def embedding_service(self) -> EmbeddingService:
+        if self._embedding_service is None:
+            self._embedding_service = get_embedding_service()
+        return self._embedding_service
+
+    @classmethod
+    def get_extension(cls, filename: str) -> str:
+        return Path(filename).suffix.lower()
+
+    @classmethod
+    def validate_file(cls, file_content: bytes, filename: str, max_size_mb: int = 5) -> str:
+        """Validate filename, extension, non-empty content, and size. Returns safe filename."""
+        safe_name = sanitize_filename(filename)
+        ext = cls.get_extension(safe_name)
+
+        if ext not in cls.SUPPORTED_EXTENSIONS:
+            supported = ", ".join(sorted(cls.SUPPORTED_EXTENSIONS))
+            raise ValueError(
+                f"Unsupported file type '{ext or 'none'}'. Supported formats: {supported}"
+            )
+        if not file_content or len(file_content) == 0:
+            raise ValueError("Uploaded file is empty")
+
+        max_bytes = max_size_mb * 1024 * 1024
+        if len(file_content) > max_bytes:
+            raise ValueError(f"File size exceeds {max_size_mb}MB limit")
+
+        return safe_name
+
     def extract_text(self, file_content: bytes, filename: str) -> str:
-        """Extract text content from various file formats."""
-        ext = filename.lower().split('.')[-1]
-        
-        if ext == 'txt' or ext == 'md':
-            return file_content.decode('utf-8', errors='ignore')
-        
-        elif ext == 'pdf':
+        """Extract text content from supported file formats."""
+        if not file_content:
+            raise ValueError("File content is empty")
+
+        ext = self.get_extension(filename)
+
+        if ext in TEXT_EXTENSIONS:
+            return self._extract_text_bytes(file_content)
+        if ext == ".pdf":
             return self._extract_pdf(file_content)
-        
-        elif ext == 'docx':
+        if ext == ".docx":
             return self._extract_docx(file_content)
-        
-        else:
-            raise ValueError(f"Unsupported file type: {ext}")
-    
+
+        supported = ", ".join(sorted(self.SUPPORTED_EXTENSIONS))
+        raise ValueError(
+            f"Unsupported file type '{ext or 'none'}'. Supported formats: {supported}"
+        )
+
+    def _extract_text_bytes(self, content: bytes) -> str:
+        """Decode plain text/code files with UTF-8 BOM and Latin-1 fallback."""
+        # Reject likely binary payloads containing NUL bytes
+        if b"\x00" in content[:4096]:
+            raise ValueError("File appears to be binary rather than valid text")
+        for encoding in ("utf-8-sig", "utf-8", "latin-1"):
+            try:
+                return content.decode(encoding)
+            except UnicodeDecodeError:
+                continue
+        return content.decode("utf-8", errors="ignore")
+
     def _extract_pdf(self, content: bytes) -> str:
-        """Extract text from PDF."""
-        reader = PdfReader(io.BytesIO(content))
-        text_parts = []
-        for page in reader.pages:
-            text = page.extract_text()
-            if text:
-                text_parts.append(text)
-        return "\n\n".join(text_parts)
-    
+        """Extract text from a PDF file, raising ValueError for corrupt/encrypted files."""
+        try:
+            reader = PdfReader(io.BytesIO(content))
+            if reader.is_encrypted:
+                raise ValueError("Encrypted PDF files are not supported")
+            text_parts = []
+            for page in reader.pages:
+                page_text = page.extract_text() or ""
+                if page_text.strip():
+                    text_parts.append(page_text.strip())
+            return "\n\n".join(text_parts)
+        except ValueError:
+            raise
+        except (PdfReadError, Exception) as e:
+            raise ValueError(f"Could not read PDF file: {type(e).__name__}") from e
+
     def _extract_docx(self, content: bytes) -> str:
-        """Extract text from DOCX."""
-        doc = Document(io.BytesIO(content))
-        paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
-        return "\n\n".join(paragraphs)
-    
+        """Extract paragraphs and table text from a DOCX file."""
+        try:
+            doc = Document(io.BytesIO(content))
+            parts: list[str] = []
+            for p in doc.paragraphs:
+                if p.text.strip():
+                    parts.append(p.text.strip())
+            for table in doc.tables:
+                for row in table.rows:
+                    cells = [c.text.strip() for c in row.cells if c.text.strip()]
+                    if cells:
+                        parts.append(" | ".join(cells))
+            return "\n\n".join(parts)
+        except (zipfile.BadZipFile, Exception) as e:
+            raise ValueError(f"Could not read DOCX file: {type(e).__name__}") from e
+
     def chunk_text(
-        self, 
-        text: str, 
-        max_tokens: int = None,
-        overlap_tokens: int = None
+        self,
+        text: str,
+        max_tokens: Optional[int] = None,
+        overlap_tokens: Optional[int] = None,
+        max_chunks: Optional[int] = None,
     ) -> list[str]:
-        """
-        Split text into chunks for embedding.
-        Uses token-based splitting for accuracy.
-        """
-        max_tokens = max_tokens or self.settings.max_chunk_size
-        overlap_tokens = overlap_tokens or self.settings.chunk_overlap
-        
-        tokens = self.tokenizer.encode(text)
+        """Split text into overlapping token-based chunks without dropping tail tokens."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return []
+
+        max_tokens = max_tokens if max_tokens is not None else self.settings.max_chunk_size
+        overlap_tokens = overlap_tokens if overlap_tokens is not None else self.settings.chunk_overlap
+        max_chunks = max_chunks if max_chunks is not None else self.settings.max_chunks_per_file
+
+        if max_tokens <= 0:
+            raise ValueError("max_tokens must be greater than 0")
+        if overlap_tokens < 0 or overlap_tokens >= max_tokens:
+            raise ValueError("overlap_tokens must be >= 0 and < max_tokens")
+
+        step = max_tokens - overlap_tokens
+        enc = _get_encoding()
+
+        if enc is not None:
+            tokens = enc.encode(cleaned)
+            if not tokens:
+                return []
+            chunks: list[str] = []
+            start = 0
+            while start < len(tokens) and len(chunks) < max_chunks:
+                end = min(start + max_tokens, len(tokens))
+                chunk_text = enc.decode(tokens[start:end]).strip()
+                if chunk_text:
+                    chunks.append(chunk_text)
+                if end >= len(tokens):
+                    break
+                start += step
+            return chunks
+
+        # Offline fallback: whitespace word chunking (~1.3 tokens/word)
+        words = cleaned.split()
+        if not words:
+            return []
+        max_words = max(1, int(max_tokens / 1.3))
+        overlap_words = min(max_words - 1, max(0, int(overlap_tokens / 1.3)))
+        word_step = max(1, max_words - overlap_words)
+
         chunks = []
-        
         start = 0
-        while start < len(tokens):
-            end = min(start + max_tokens, len(tokens))
-            chunk_tokens = tokens[start:end]
-            chunk_text = self.tokenizer.decode(chunk_tokens)
-            chunks.append(chunk_text)
-            start = end - overlap_tokens
-            
-            # Prevent infinite loop
-            if start >= len(tokens) - overlap_tokens:
+        while start < len(words) and len(chunks) < max_chunks:
+            end = min(start + max_words, len(words))
+            chunks.append(" ".join(words[start:end]))
+            if end >= len(words):
                 break
-        
+            start += word_step
         return chunks
-    
+
     def generate_summary(self, chunk: str, max_length: int = 255) -> str:
-        """
-        Generate a short summary of a chunk.
-        For lean storage - we store summaries, not full text.
-        """
-        # Simple extractive summary: first N characters
-        # In production, could use LLM for better summaries
-        summary = chunk.strip()[:max_length]
-        if len(chunk) > max_length:
-            # Try to end at a word boundary
-            last_space = summary.rfind(' ')
-            if last_space > max_length * 0.7:
-                summary = summary[:last_space] + "..."
-            else:
-                summary = summary + "..."
-        return summary
-    
+        """Generate a concise word-boundary extractive summary of a chunk."""
+        summary = chunk.strip().replace("\n", " ")
+        if len(summary) <= max_length:
+            return summary
+        cut = summary[: max_length - 3]
+        last_space = cut.rfind(" ")
+        if last_space > max_length * 0.7:
+            cut = cut[:last_space]
+        return cut.rstrip() + "..."
+
     async def process_file(
         self,
         file_content: bytes,
         filename: str,
         user_id: str,
-        project_id: str
+        project_id: str,
     ) -> dict:
+        """Full ingestion pipeline:
+
+        1. Validate filename, extension, size, and non-empty payload.
+        2. Extract text (fails fast on corrupt/encrypted files before storing).
+        3. Chunk text with token-based overlap.
+        4. Upload raw file to Supabase Storage.
+        5. Record metadata in `project_context` (non-fatal if table absent).
+        6. Replace old vectors for this file and store new embeddings when
+           an embedding provider is configured.
         """
-        Full file processing pipeline:
-        1. Upload to Supabase Storage
-        2. Extract text
-        3. Chunk text
-        4. Generate embeddings (TODO: integrate with embedding model)
-        5. Store vectors with summaries (not full text)
-        
-        Returns processing results.
-        """
-        # 1. Upload to storage
-        storage_path = await self.supabase.upload_file(
-            file_path=f"{project_id}/{filename}",
-            file_content=file_content,
-            user_id=user_id
+        safe_filename = self.validate_file(
+            file_content, filename, max_size_mb=self.settings.max_upload_size_mb
         )
-        
-        # 2. Extract text
-        text = self.extract_text(file_content, filename)
-        
-        # 3. Chunk text
+
+        # Extract and validate readable text before uploading to storage
+        text = self.extract_text(file_content, safe_filename)
+        if not text.strip():
+            raise ValueError(
+                "No extractable text found in file (for example, scanned/image-only PDFs are not supported)"
+            )
+
         chunks = self.chunk_text(text)
-        
-        # 4. Generate summaries (for lean storage)
-        summaries = [self.generate_summary(chunk) for chunk in chunks]
-        
-        # 5. Prepare metadata
-        metadata_list = [
-            {
-                "project_id": project_id,
-                "user_id": user_id,
-                "filename": filename,
-                "storage_path": storage_path,
-                "chunk_index": i,
-                "total_chunks": len(chunks)
-            }
-            for i in range(len(chunks))
-        ]
-        
-        # TODO: Generate actual embeddings using embedding model
-        # For now, return processing summary
-        # embeddings = await self._generate_embeddings(chunks)
-        # await self.supabase.store_vectors(embeddings, summaries, metadata_list)
-        
+        if not chunks:
+            raise ValueError("File did not yield any text chunks")
+
+        # Upload raw file to Supabase Storage
+        storage_path = await self.supabase.upload_file(
+            file_path=f"{project_id}/{safe_filename}",
+            file_content=file_content,
+            user_id=user_id,
+        )
+
+        vectors_stored = 0
+        status = "stored_without_embeddings"
+        retrieval_mode = "tfidf_fallback"
+        message = (
+            "File uploaded and chunked. Vector embeddings skipped because no "
+            "EMBEDDING_API_KEY / OPENAI_API_KEY is configured; retrieval will use "
+            "TF-IDF cosine similarity over uploaded file text."
+        )
+
+        if self.embedding_service.is_available:
+            try:
+                embeddings = await self.embedding_service.embed_texts(chunks)
+                metadata_list = [
+                    {
+                        "project_id": project_id,
+                        "filename": safe_filename,
+                        "storage_path": storage_path,
+                        "chunk_index": i,
+                        "total_chunks": len(chunks),
+                        "embedding_model": self.embedding_service.model,
+                    }
+                    for i in range(len(chunks))
+                ]
+
+                # Remove old vectors for this exact file before inserting fresh ones
+                await self.supabase.delete_user_context_vectors_for_file(
+                    user_id=user_id,
+                    project_id=project_id,
+                    file_name=safe_filename,
+                )
+
+                stored = await self.supabase.store_user_context_vectors(
+                    user_id=user_id,
+                    project_id=project_id,
+                    embeddings=embeddings,
+                    texts=chunks,
+                    file_name=safe_filename,
+                    metadata=metadata_list,
+                )
+                vectors_stored = len(stored)
+                status = "indexed"
+                retrieval_mode = "vector"
+                message = (
+                    f"File uploaded and indexed with {vectors_stored} vector chunk(s) "
+                    f"using {self.embedding_service.model}."
+                )
+            except EmbeddingError as e:
+                logger.warning("Embedding generation failed for %s: %s", safe_filename, str(e))
+                status = "stored_embedding_failed"
+                retrieval_mode = "tfidf_fallback"
+                message = (
+                    f"File uploaded, but embedding generation failed ({e}). "
+                    "Retrieval will fall back to TF-IDF cosine similarity."
+                )
+            except Exception as e:
+                logger.warning(
+                    "Vector storage failed for %s (%s); falling back to TF-IDF",
+                    safe_filename,
+                    type(e).__name__,
+                )
+                status = "stored_embedding_failed"
+                retrieval_mode = "tfidf_fallback"
+                message = (
+                    "File uploaded, but vector storage is unavailable. "
+                    "Check that migration-v2.sql has been applied. Retrieval will fall back to TF-IDF."
+                )
+
+        # Best-effort metadata record in project_context table
+        try:
+            await self.supabase.upsert_project_context_record(
+                project_id=project_id,
+                storage_path=storage_path,
+                file_name=safe_filename,
+                file_type=self.get_extension(safe_filename).lstrip("."),
+                file_size_bytes=len(file_content),
+                processed=(vectors_stored > 0),
+            )
+        except Exception as e:
+            logger.debug("Skipping project_context metadata update: %s", type(e).__name__)
+
         return {
             "storage_path": storage_path,
-            "filename": filename,
+            "filename": safe_filename,
             "chunks_created": len(chunks),
-            "status": "processed",
-            "message": "File uploaded and chunked. Embedding generation pending."
+            "vectors_stored": vectors_stored,
+            "status": status,
+            "retrieval_mode": retrieval_mode,
+            "message": message,
         }
 
 
 def get_ingestion_service() -> FileIngestionService:
-    """Dependency injection for ingestion service."""
+    """Dependency injection for FileIngestionService."""
     return FileIngestionService()

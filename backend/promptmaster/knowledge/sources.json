@@ -1,0 +1,105 @@
+[
+  {
+    "id": "openai-prompt-engineering",
+    "name": "OpenAI API Prompt Engineering Guide",
+    "url": "https://platform.openai.com/docs/guides/prompt-engineering",
+    "source_type": "official_documentation",
+    "date_published": null,
+    "last_verified": "2026-12-27",
+    "sections": ["foundational-principles", "engineering-techniques", "provider-and-model-guidance"],
+    "claims": [
+      "Clear instructions, reference grounding, task decomposition, structured outputs, and systematic testing improve reliability.",
+      "Reasoning-model guidance differs from general chat models; avoid forcing verbose reasoning prose where models reason internally."
+    ]
+  },
+  {
+    "id": "anthropic-prompt-engineering",
+    "name": "Anthropic Claude Prompt Engineering Documentation",
+    "url": "https://docs.anthropic.com/en/docs/build-with-claude/prompt-engineering/overview",
+    "source_type": "official_documentation",
+    "date_published": null,
+    "last_verified": "2026-12-27",
+    "sections": ["foundational-principles", "engineering-techniques", "provider-and-model-guidance"],
+    "claims": [
+      "Direct, explicit instructions and consistent delimiters (XML tags or structured sections) reduce ambiguity.",
+      "Positive framing paired with concrete boundaries outperforms vague negative-only instructions."
+    ]
+  },
+  {
+    "id": "anthropic-context-engineering",
+    "name": "Anthropic: Effective Context Engineering for AI Agents",
+    "url": "https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents",
+    "source_type": "official_engineering_article",
+    "date_published": null,
+    "last_verified": "2026-12-27",
+    "sections": ["context-engineering", "tool-calling-and-agents", "rag-and-long-context"],
+    "claims": [
+      "Treat context as a finite attention budget and curate the smallest set of high-signal tokens.",
+      "Combine clear tool contracts, structured state, and just-in-time retrieval rather than dumping full documents."
+    ]
+  },
+  {
+    "id": "google-gemini-prompting",
+    "name": "Google Gemini API Prompt Design Strategies",
+    "url": "https://ai.google.dev/gemini-api/docs/prompting-strategies",
+    "source_type": "official_documentation",
+    "date_published": null,
+    "last_verified": "2026-12-27",
+    "sections": ["foundational-principles", "multimodal-prompting", "provider-and-model-guidance"],
+    "claims": [
+      "Effective prompts specify persona/context, explicit task verb, reference data, and output format.",
+      "Prompt design is iterative: start simple, evaluate on representative inputs, then add targeted constraints or examples."
+    ]
+  },
+  {
+    "id": "mcp-specification",
+    "name": "Model Context Protocol Specification (2026-07-28)",
+    "url": "https://modelcontextprotocol.io/specification/2026-07-28",
+    "source_type": "official_specification",
+    "date_published": "2026-07-28",
+    "last_verified": "2026-12-27",
+    "sections": ["tool-calling-and-agents", "security-and-reliability", "provider-and-model-guidance"],
+    "claims": [
+      "Streamable HTTP supersedes legacy SSE for remote MCP servers.",
+      "Remote MCP servers protecting user data should use OAuth 2.1 / Protected Resource Metadata (RFC 9728) and token validation."
+    ]
+  },
+  {
+    "id": "mcp-python-sdk",
+    "name": "Official MCP Python SDK",
+    "url": "https://github.com/modelcontextprotocol/python-sdk",
+    "source_type": "official_sdk",
+    "date_published": null,
+    "last_verified": "2026-12-27",
+    "sections": ["tool-calling-and-agents", "provider-and-model-guidance"],
+    "claims": [
+      "MCP SDK v2 provides MCPServer (replacing v1 FastMCP namespace) with native stdio and Streamable HTTP transports."
+    ]
+  },
+  {
+    "id": "agent-skills-spec",
+    "name": "Agent Skills Open Specification",
+    "url": "https://agentskills.io/specification",
+    "source_type": "official_specification",
+    "date_published": null,
+    "last_verified": "2026-12-27",
+    "sections": ["tool-calling-and-agents", "context-engineering", "provider-and-model-guidance"],
+    "claims": [
+      "Skills use a directory containing SKILL.md with YAML frontmatter (name, description, optional license, compatibility, metadata, allowed-tools).",
+      "Progressive disclosure keeps discovery token overhead low by loading only frontmatter initially."
+    ]
+  },
+  {
+    "id": "owasp-llm-top10",
+    "name": "OWASP Top 10 for LLM Applications",
+    "url": "https://genai.owasp.org/llm-top-10/",
+    "source_type": "security_standard",
+    "date_published": null,
+    "last_verified": "2026-12-27",
+    "sections": ["security-and-reliability"],
+    "claims": [
+      "Prompt injection, sensitive information disclosure, and improper output handling are primary risks for LLM systems.",
+      "Structural prompt delimiters help clarity but are not a sole security boundary; enforce authorization and validation outside the model."
+    ]
+  }
+]

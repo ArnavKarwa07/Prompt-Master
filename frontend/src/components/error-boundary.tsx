@@ -1,8 +1,7 @@
 "use client";
 
 import { Component, ReactNode } from "react";
-import { AlertTriangle, RefreshCw } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { AlertTriangle, RefreshCw, Home } from "lucide-react";
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -28,7 +27,6 @@ export class ErrorBoundary extends Component<
   }
 
   componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
-    // Log error to error tracking service (e.g., Sentry)
     console.error("ErrorBoundary caught an error:", error, errorInfo);
   }
 
@@ -43,45 +41,52 @@ export class ErrorBoundary extends Component<
       }
 
       return (
-        <div className="min-h-screen flex items-center justify-center p-4">
-          <div className="glass-strong rounded-xl p-8 max-w-md w-full space-y-6 text-center">
+        <div className="min-h-svh flex items-center justify-center bg-[#dceeff] p-4 sm:p-6">
+          <div className="slush-card-lg bg-white border border-black rounded-[28px] p-8 sm:p-10 max-w-md w-full space-y-6 text-center">
             <div className="flex justify-center">
-              <div className="p-4 rounded-full bg-red-500/10">
-                <AlertTriangle className="h-12 w-12 text-red-500" />
+              <div className="w-16 h-16 rounded-full bg-[#fb4903] border border-black flex items-center justify-center">
+                <AlertTriangle
+                  className="h-8 w-8 text-black"
+                  aria-hidden="true"
+                />
               </div>
             </div>
 
             <div className="space-y-2">
-              <h2 className="text-2xl font-bold">Something went wrong</h2>
-              <p className="text-muted-foreground">
-                We encountered an unexpected error. Please try refreshing the
-                page.
+              <h2 className="text-2xl font-bold tracking-tight text-black">
+                Something went wrong
+              </h2>
+              <p className="text-base text-black/75 leading-relaxed">
+                We hit an unexpected error on this screen. Try again or return
+                to the home page.
               </p>
             </div>
 
             {process.env.NODE_ENV === "development" && this.state.error && (
-              <div className="mt-4 p-4 bg-red-950/20 rounded-lg text-left">
-                <p className="text-xs font-mono text-red-400">
+              <div className="p-4 bg-[#e9e9e9] border border-black rounded-[20px] text-left overflow-x-auto">
+                <p className="text-xs font-mono text-black break-words">
                   {this.state.error.toString()}
                 </p>
               </div>
             )}
 
-            <div className="flex gap-3">
-              <Button
+            <div className="flex flex-col sm:flex-row gap-3">
+              <button
+                type="button"
                 onClick={this.handleReset}
-                variant="outline"
-                className="flex-1"
+                className="slush-ghost flex-1 min-h-[44px] inline-flex items-center justify-center gap-2 rounded-full border border-black bg-white px-5 py-2.5 text-sm font-semibold text-black hover:bg-[#e9e9e9] transition-colors cursor-pointer"
               >
-                <RefreshCw className="h-4 w-4 mr-2" />
-                Try Again
-              </Button>
-              <Button
+                <RefreshCw className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>Try Again</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => (window.location.href = "/")}
-                className="flex-1 gradient-primary text-white"
+                className="slush-cta flex-1 min-h-[44px] inline-flex items-center justify-center gap-2 rounded-full border border-black bg-black px-5 py-2.5 text-sm font-semibold text-white hover:bg-black/85 transition-colors cursor-pointer"
               >
-                Go Home
-              </Button>
+                <Home className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>Go Home</span>
+              </button>
             </div>
           </div>
         </div>

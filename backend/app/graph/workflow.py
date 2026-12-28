@@ -1,19 +1,19 @@
 """
 LangGraph Workflow
-Defines the multi-agent graph with supervisor routing.
+Defines the multi-agent prompt optimization graph with supervisor routing and RAG.
 """
-from langgraph.graph import StateGraph, END
-from typing import TypedDict, Optional, Literal, Annotated
-from operator import add
+from typing import Optional, TypedDict
 
-from app.agents import get_agent, AgentState, AGENT_REGISTRY
-from app.graph.supervisor import get_supervisor
+from langgraph.graph import END, StateGraph
+
+from app.agents import AGENT_REGISTRY, AgentState, get_agent
 from app.graph.rag_node import get_rag_node
-from app.core.supabase_client import get_supabase_service
+from app.graph.supervisor import get_supervisor
 
 
 class GraphState(TypedDict):
-    """State that flows through the graph."""
+    """State flowing through the LangGraph workflow."""
+
     # Input
     prompt: str
     goal: str
@@ -21,226 +21,162 @@ class GraphState(TypedDict):
     use_rag: bool
     user_id: Optional[str]
     project_id: Optional[str]
-    
+
     # Routing
     selected_agent: Optional[str]
     routing_confidence: Optional[float]
     routing_reasoning: Optional[str]
-    
-    # RAG
+
+    # RAG & Context
     rag_context: Optional[str]
-    project_context: Optional[str]  # Context from project files
-    
+    project_context: Optional[str]
+    retrieval_mode: Optional[str]
+    context_files_used: Optional[list[str]]
+
     # Output
     score: Optional[int]
+    rubric_breakdown: Optional[dict[str, int]]
+    rubric_weights: Optional[dict[str, int]]
     feedback: Optional[str]
     optimized_prompt: Optional[str]
     error: Optional[str]
+    error_status_code: Optional[int]
 
 
 async def supervisor_node(state: GraphState) -> GraphState:
-    """
-    Supervisor node that routes to the appropriate agent.
-    Respects force_agent if provided.
-    """
-    # If agent is forced by user, use that
-    if state.get("force_agent") and state["force_agent"] in AGENT_REGISTRY:
+    """Route to a manually forced agent or classify with the supervisor LLM."""
+    force_agent = state.get("force_agent")
+    if force_agent and force_agent in AGENT_REGISTRY:
         return {
             **state,
-            "selected_agent": state["force_agent"],
+            "selected_agent": force_agent,
             "routing_confidence": 1.0,
-            "routing_reasoning": "Agent manually selected by user"
+            "routing_reasoning": "Agent manually selected by user",
         }
-    
-    # Otherwise, use supervisor to classify
+
     supervisor = get_supervisor()
     result = await supervisor.classify(state["prompt"], state["goal"])
-    
+
     return {
         **state,
         "selected_agent": result["agent"],
         "routing_confidence": result["confidence"],
-        "routing_reasoning": result["reasoning"]
+        "routing_reasoning": result["reasoning"],
     }
 
 
 async def rag_node(state: GraphState) -> GraphState:
-    """
-    RAG node that fetches relevant prompt engineering context.
-    Uses knowledge base search for relevant best practices.
-    Also fetches project-specific context files if available.
-    """
+    """Fetch prompt engineering KB context and optional project file context."""
     if not state.get("use_rag", True):
-        return state
-    
+        return {
+            **state,
+            "rag_context": "",
+            "project_context": "",
+            "retrieval_mode": "disabled",
+            "context_files_used": [],
+        }
+
     rag = get_rag_node()
-    
-    # Get the agent type for agent-specific tips
-    agent_type = state.get("selected_agent", "general")
-    
-    # Get prompt engineering knowledge base context
-    context = await rag.get_relevant_context(
-        state["prompt"],
-        state["goal"],
+    agent_type = state.get("selected_agent") or "general"
+
+    kb_context, kb_mode = await rag.get_relevant_context_with_mode(
+        prompt=state["prompt"],
+        goal=state["goal"],
         agent_type=agent_type,
-        use_database=state.get("user_id") is not None
+        use_database=state.get("user_id") is not None,
     )
-    
-    # Get project-specific file context if user and project are provided
+
     project_context = ""
+    project_mode = "none"
+    files_used: list[str] = []
+
     if state.get("user_id") and state.get("project_id"):
-        try:
-            supabase = get_supabase_service()
-            project_context = await supabase.get_project_context_text(
-                state["user_id"],
-                state["project_id"]
-            )
-        except Exception:
-            # Silently continue if project context fails
-            pass
-    
+        project_context, project_mode, files_used = await rag.get_project_context(
+            user_id=state["user_id"],  # type: ignore[arg-type]
+            project_id=state["project_id"],  # type: ignore[arg-type]
+            prompt=state["prompt"],
+            goal=state["goal"],
+        )
+
+    effective_mode = project_mode if project_mode != "none" else kb_mode
+
     return {
         **state,
-        "rag_context": context,
-        "project_context": project_context
+        "rag_context": kb_context,
+        "project_context": project_context,
+        "retrieval_mode": effective_mode,
+        "context_files_used": files_used,
+    }
+
+
+async def _run_agent_node(agent_type: str, state: GraphState) -> GraphState:
+    """Execute the specified specialized agent and merge its outputs into GraphState."""
+    agent = get_agent(agent_type)
+    agent_state: AgentState = {
+        "prompt": state["prompt"],
+        "goal": state["goal"],
+        "context": None,
+        "agent_type": agent_type,
+        "score": None,
+        "rubric_breakdown": None,
+        "rubric_weights": None,
+        "feedback": None,
+        "optimized_prompt": None,
+        "rag_context": state.get("rag_context"),
+        "project_context": state.get("project_context"),
+        "error": None,
+        "error_status_code": None,
+    }
+    result = await agent.evaluate(agent_state)
+    return {
+        **state,
+        "score": result.get("score"),
+        "rubric_breakdown": result.get("rubric_breakdown"),
+        "rubric_weights": result.get("rubric_weights"),
+        "feedback": result.get("feedback"),
+        "optimized_prompt": result.get("optimized_prompt"),
+        "error": result.get("error"),
+        "error_status_code": result.get("error_status_code"),
     }
 
 
 async def coding_agent_node(state: GraphState) -> GraphState:
-    """Coding agent evaluation node."""
-    agent = get_agent("coding")
-    agent_state = {
-        "prompt": state["prompt"],
-        "goal": state["goal"],
-        "context": None,
-        "agent_type": None,
-        "score": None,
-        "feedback": None,
-        "optimized_prompt": None,
-        "rag_context": state.get("rag_context"),
-        "project_context": state.get("project_context"),
-        "error": None
-    }
-    result = await agent.evaluate(agent_state)
-    
-    return {
-        **state,
-        "score": result.get("score"),
-        "feedback": result.get("feedback"),
-        "optimized_prompt": result.get("optimized_prompt"),
-        "error": result.get("error")
-    }
+    return await _run_agent_node("coding", state)
 
 
 async def creative_agent_node(state: GraphState) -> GraphState:
-    """Creative agent evaluation node."""
-    agent = get_agent("creative")
-    agent_state = {
-        "prompt": state["prompt"],
-        "goal": state["goal"],
-        "context": None,
-        "agent_type": None,
-        "score": None,
-        "feedback": None,
-        "optimized_prompt": None,
-        "rag_context": state.get("rag_context"),
-        "project_context": state.get("project_context"),
-        "error": None
-    }
-    result = await agent.evaluate(agent_state)
-    
-    return {
-        **state,
-        "score": result.get("score"),
-        "feedback": result.get("feedback"),
-        "optimized_prompt": result.get("optimized_prompt"),
-        "error": result.get("error")
-    }
+    return await _run_agent_node("creative", state)
 
 
 async def analyst_agent_node(state: GraphState) -> GraphState:
-    """Analyst agent evaluation node."""
-    agent = get_agent("analyst")
-    agent_state = {
-        "prompt": state["prompt"],
-        "goal": state["goal"],
-        "context": None,
-        "agent_type": None,
-        "score": None,
-        "feedback": None,
-        "optimized_prompt": None,
-        "rag_context": state.get("rag_context"),
-        "project_context": state.get("project_context"),
-        "error": None
-    }
-    result = await agent.evaluate(agent_state)
-    
-    return {
-        **state,
-        "score": result.get("score"),
-        "feedback": result.get("feedback"),
-        "optimized_prompt": result.get("optimized_prompt"),
-        "error": result.get("error")
-    }
+    return await _run_agent_node("analyst", state)
 
 
 async def general_agent_node(state: GraphState) -> GraphState:
-    """General agent evaluation node."""
-    agent = get_agent("general")
-    agent_state = {
-        "prompt": state["prompt"],
-        "goal": state["goal"],
-        "context": None,
-        "agent_type": None,
-        "score": None,
-        "feedback": None,
-        "optimized_prompt": None,
-        "rag_context": state.get("rag_context"),
-        "project_context": state.get("project_context"),
-        "error": None
-    }
-    result = await agent.evaluate(agent_state)
-    
-    return {
-        **state,
-        "score": result.get("score"),
-        "feedback": result.get("feedback"),
-        "optimized_prompt": result.get("optimized_prompt"),
-        "error": result.get("error")
-    }
+    return await _run_agent_node("general", state)
 
 
 def route_to_agent(state: GraphState) -> str:
-    """Router function that directs to the selected agent."""
-    agent = state.get("selected_agent", "general")
+    """Route to the selected specialized agent node (defaults safely to general)."""
+    agent = (state.get("selected_agent") or "general").lower()
+    if agent not in AGENT_REGISTRY:
+        agent = "general"
     return f"{agent}_agent"
 
 
 def build_graph() -> StateGraph:
-    """
-    Build and return the LangGraph workflow.
-    
-    Graph structure:
-    Entry -> Supervisor -> RAG -> [Agent Selection] -> End
-    """
-    # Create the graph
+    """Build the LangGraph workflow: Entry -> Supervisor -> RAG -> [Agent] -> END."""
     workflow = StateGraph(GraphState)
-    
-    # Add nodes
+
     workflow.add_node("supervisor", supervisor_node)
     workflow.add_node("rag", rag_node)
     workflow.add_node("coding_agent", coding_agent_node)
     workflow.add_node("creative_agent", creative_agent_node)
     workflow.add_node("analyst_agent", analyst_agent_node)
     workflow.add_node("general_agent", general_agent_node)
-    
-    # Set entry point
+
     workflow.set_entry_point("supervisor")
-    
-    # Supervisor -> RAG
     workflow.add_edge("supervisor", "rag")
-    
-    # RAG -> Conditional routing to agents
     workflow.add_conditional_edges(
         "rag",
         route_to_agent,
@@ -249,28 +185,25 @@ def build_graph() -> StateGraph:
             "creative_agent": "creative_agent",
             "analyst_agent": "analyst_agent",
             "general_agent": "general_agent",
-        }
+        },
     )
-    
-    # All agents -> END
+
     workflow.add_edge("coding_agent", END)
     workflow.add_edge("creative_agent", END)
     workflow.add_edge("analyst_agent", END)
     workflow.add_edge("general_agent", END)
-    
+
     return workflow
 
 
-# Compiled graph singleton
 _compiled_graph = None
 
 
 def get_graph():
-    """Get or create the compiled graph."""
+    """Get or create the compiled LangGraph singleton."""
     global _compiled_graph
     if _compiled_graph is None:
-        workflow = build_graph()
-        _compiled_graph = workflow.compile()
+        _compiled_graph = build_graph().compile()
     return _compiled_graph
 
 
@@ -280,24 +213,11 @@ async def run_prompt_optimization(
     force_agent: Optional[str] = None,
     use_rag: bool = True,
     user_id: Optional[str] = None,
-    project_id: Optional[str] = None
+    project_id: Optional[str] = None,
 ) -> dict:
-    """
-    Run the full prompt optimization workflow.
-    
-    Args:
-        prompt: The prompt to optimize
-        goal: The user's stated goal
-        force_agent: Optional agent to force (bypass supervisor)
-        use_rag: Whether to use RAG for context
-        user_id: Optional user ID for authenticated requests
-        project_id: Optional project ID for saving history
-    
-    Returns:
-        Complete result with score, feedback, and optimized prompt
-    """
+    """Run the complete prompt optimization workflow."""
     graph = get_graph()
-    
+
     initial_state: GraphState = {
         "prompt": prompt,
         "goal": goal,
@@ -309,24 +229,35 @@ async def run_prompt_optimization(
         "routing_confidence": None,
         "routing_reasoning": None,
         "rag_context": None,
+        "project_context": None,
+        "retrieval_mode": None,
+        "context_files_used": None,
         "score": None,
+        "rubric_breakdown": None,
+        "rubric_weights": None,
         "feedback": None,
         "optimized_prompt": None,
         "error": None,
+        "error_status_code": None,
     }
-    
+
     result = await graph.ainvoke(initial_state)
-    
+
     return {
         "prompt": result["prompt"],
         "goal": result["goal"],
         "agent": result["selected_agent"],
         "routing": {
             "confidence": result["routing_confidence"],
-            "reasoning": result["routing_reasoning"]
+            "reasoning": result["routing_reasoning"],
         },
         "score": result["score"],
+        "rubric_breakdown": result.get("rubric_breakdown"),
+        "rubric_weights": result.get("rubric_weights"),
         "feedback": result["feedback"],
         "optimized_prompt": result["optimized_prompt"],
-        "error": result.get("error")
+        "retrieval_mode": result.get("retrieval_mode"),
+        "context_files_used": result.get("context_files_used") or [],
+        "error": result.get("error"),
+        "error_status_code": result.get("error_status_code"),
     }

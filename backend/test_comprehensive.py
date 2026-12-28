@@ -309,8 +309,8 @@ def test_edge_cases():
         expected_fields=["agent", "score", "optimized_prompt"]
     )
     
-    # Invalid agent name
-    data = test_endpoint(
+    # Invalid agent name (strict Literal validation returns 422)
+    test_endpoint(
         "Invalid agent name handling",
         "POST",
         f"{BASE_URL}{API_VERSION}/prompts/optimize",
@@ -320,15 +320,8 @@ def test_edge_cases():
             "force_agent": "invalid_agent_name",
             "project_id": None
         },
-        expected_fields=["agent", "score"]
+        expected_status=422
     )
-    
-    # Should fall back to auto-routing
-    if data and data.get("agent") in ["coding", "creative", "analyst", "general"]:
-        results.add_pass("Invalid agent fallback to auto-routing")
-    elif data:
-        results.add_fail("Invalid agent handling", 
-                        f"Expected valid agent, got '{data.get('agent')}'")
     
     # Special characters in prompt
     special_chars_data = test_endpoint(

@@ -1,46 +1,100 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { api } from "@/lib/api";
-import { GlobalLoading } from "@/components/global-loading";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { AlertTriangle, RefreshCw } from "lucide-react";
 
-type BackendStatus = "checking" | "ready";
+const RAW_API_BASE_URL =
+  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api/v1";
 
+const HEALTH_URL = `${RAW_API_BASE_URL.replace(/\/+$/, "").replace(
+  /\/api\/v1$/,
+  ""
+)}/health`;
+
+const FETCH_TIMEOUT_MS = 6_000;
+
+type BackendStatus = "checking" | "ready" | "offline";
+
+async function pingHealth(): Promise<void> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(HEALTH_URL, { signal: controller.signal });
+    if (!res.ok) throw new Error(`Health check returned ${res.status}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Non-blocking backend probe: renders the app immediately so users are never
+ * trapped on a splash screen, and displays a crisp Slush banner only if the API
+ * cannot be reached.
+ */
 export function BackendGate({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<BackendStatus>("checking");
-  const retryTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [retrying, setRetrying] = useState(false);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    let cancelled = false;
-    let attempt = 0;
+    mountedRef.current = true;
+    let active = true;
 
-    const checkHealth = async () => {
-      attempt += 1;
-      try {
-        const result = await api.healthCheck();
-        if (cancelled) return;
-        setStatus("ready");
-      } catch (error) {
-        if (cancelled) return;
-
-        const delayMs = Math.min(2000 + attempt * 1000, 10000);
-        retryTimeout.current = setTimeout(checkHealth, delayMs);
-      }
-    };
-
-    checkHealth();
+    pingHealth()
+      .then(() => {
+        if (active && mountedRef.current) setStatus("ready");
+      })
+      .catch(() => {
+        if (active && mountedRef.current) setStatus("offline");
+      });
 
     return () => {
-      cancelled = true;
-      if (retryTimeout.current) {
-        clearTimeout(retryTimeout.current);
-      }
+      active = false;
+      mountedRef.current = false;
     };
   }, []);
 
-  if (status !== "ready") {
-    return <GlobalLoading message="Loading" />;
-  }
+  const handleRetry = useCallback(async () => {
+    setRetrying(true);
+    try {
+      await pingHealth();
+      if (mountedRef.current) setStatus("ready");
+    } catch {
+      if (mountedRef.current) setStatus("offline");
+    } finally {
+      if (mountedRef.current) setRetrying(false);
+    }
+  }, []);
 
-  return <>{children}</>;
+  return (
+    <>
+      {status === "offline" && (
+        <div className="bg-[#ffffff] border-b border-black px-4 py-2.5">
+          <div
+            role="status"
+            aria-live="polite"
+            className="max-w-[1440px] mx-auto flex flex-wrap items-center justify-center gap-3 rounded-2xl border border-black bg-[#ffd731] text-[#000000] py-2.5 px-4 text-tier-small"
+          >
+            <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className="font-medium">
+              Unable to reach the Prompt Master server right now. Check your connection and try again.
+            </span>
+            <button
+              type="button"
+              onClick={handleRetry}
+              disabled={retrying}
+              className="slush-ghost min-h-[44px] px-4 text-[0.75rem] uppercase cursor-pointer"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${retrying ? "animate-spin" : ""}`}
+                aria-hidden="true"
+              />
+              {retrying ? "Checking" : "Retry"}
+            </button>
+          </div>
+        </div>
+      )}
+      {children}
+    </>
+  );
 }

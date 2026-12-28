@@ -1,17 +1,24 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useRef } from "react";
 import { useUser } from "@clerk/nextjs";
-import { motion, AnimatePresence } from "framer-motion";
-import { Loader2, Send, Sparkles, Upload as UploadIcon } from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { Textarea } from "@/components/ui/textarea";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { api, type OptimizeRequest, type OptimizeResponse } from "@/lib/api";
+import {
+  Loader2,
+  Send,
+  Sparkles,
+  Upload as UploadIcon,
+  AlertCircle,
+} from "lucide-react";
+import {
+  api,
+  SUPPORTED_FILE_ACCEPT,
+  type OptimizeRequest,
+  type OptimizeResponse,
+} from "@/lib/api";
 import { AgentSelector } from "@/components/agent-selector";
 import { ScoreIndicator } from "@/components/score-indicator";
 import { ResultPanel } from "@/components/result-panel";
+import { middleTruncateFilename } from "@/lib/format";
 import { toast } from "sonner";
 
 type AgentType = "auto" | "coding" | "creative" | "analyst" | "general";
@@ -19,21 +26,47 @@ type AgentType = "auto" | "coding" | "creative" | "analyst" | "general";
 interface PromptOptimizerProps {
   projectId?: string;
   onResult?: (result: OptimizeResponse) => void;
+  onFileUploaded?: () => void;
 }
 
-export function PromptOptimizer({ projectId, onResult }: PromptOptimizerProps) {
+export function PromptOptimizer({
+  projectId,
+  onResult,
+  onFileUploaded,
+}: PromptOptimizerProps) {
   const [prompt, setPrompt] = useState("");
   const [goal, setGoal] = useState("");
+  const [goalError, setGoalError] = useState<string | null>(null);
+  const [promptError, setPromptError] = useState<string | null>(null);
   const [selectedAgent, setSelectedAgent] = useState<AgentType>("auto");
   const [isLoading, setIsLoading] = useState(false);
+  const [isUploading, setIsUploading] = useState(false);
   const [result, setResult] = useState<OptimizeResponse | null>(null);
+  const headerFileInputRef = useRef<HTMLInputElement>(null);
   const { isSignedIn, isLoaded } = useUser();
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    if (!prompt.trim() || !goal.trim()) {
-      toast.error("Please provide both a prompt and a goal.");
+    const trimmedGoal = goal.trim();
+    const trimmedPrompt = prompt.trim();
+    let hasError = false;
+
+    if (!trimmedGoal) {
+      setGoalError("Tell us what you want this prompt to achieve.");
+      hasError = true;
+    } else {
+      setGoalError(null);
+    }
+
+    if (!trimmedPrompt) {
+      setPromptError("Paste or write the prompt you want to improve.");
+      hasError = true;
+    } else {
+      setPromptError(null);
+    }
+
+    if (hasError) {
       return;
     }
 
@@ -42,8 +75,8 @@ export function PromptOptimizer({ projectId, onResult }: PromptOptimizerProps) {
 
     try {
       const request: OptimizeRequest = {
-        prompt: prompt.trim(),
-        goal: goal.trim(),
+        prompt: trimmedPrompt,
+        goal: trimmedGoal,
         force_agent: selectedAgent === "auto" ? null : selectedAgent,
         project_id: projectId || null,
       };
@@ -51,11 +84,18 @@ export function PromptOptimizer({ projectId, onResult }: PromptOptimizerProps) {
       const response = await api.optimizePrompt(request);
       setResult(response);
       onResult?.(response);
-      toast.success("Prompt optimized successfully!");
+
+      if (response.error) {
+        toast.warning(response.error);
+      } else {
+        toast.success("Prompt optimized successfully!");
+      }
     } catch (err) {
       console.error("[PromptOptimizer] Error:", err);
       toast.error(
-        err instanceof Error ? err.message : "Failed to optimize prompt"
+        err instanceof Error
+          ? err.message
+          : "We couldn't optimize that prompt. Please try again."
       );
     } finally {
       setIsLoading(false);
@@ -65,16 +105,22 @@ export function PromptOptimizer({ projectId, onResult }: PromptOptimizerProps) {
   const handleClear = () => {
     setPrompt("");
     setGoal("");
+    setGoalError(null);
+    setPromptError(null);
     setSelectedAgent("auto");
     setResult(null);
   };
 
-  // Header file upload (visible action in the circled area)
   const triggerHeaderUpload = () => {
-    const input = document.getElementById(
-      "prompt-header-upload"
-    ) as HTMLInputElement | null;
-    input?.click();
+    if (!isSignedIn) {
+      toast.error("Sign in to upload context files.");
+      return;
+    }
+    if (!projectId) {
+      toast.error("Select a project first in the Projects tab to attach context files.");
+      return;
+    }
+    headerFileInputRef.current?.click();
   };
 
   const handleHeaderFileChange = async (
@@ -82,118 +128,198 @@ export function PromptOptimizer({ projectId, onResult }: PromptOptimizerProps) {
   ) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (!projectId) {
+      toast.error("Select a project first to attach context files.");
+      e.target.value = "";
+      return;
+    }
+
+    setIsUploading(true);
     try {
-      if (!projectId) {
-        toast.error("Select a project to attach files");
-        return;
+      const res = await api.uploadContextFile(projectId, file);
+      const safeName = middleTruncateFilename(res.filename, 28);
+      if (res.status === "indexed") {
+        toast.success(`${safeName} indexed (${res.vectors_stored} vector chunks)`);
+      } else if (res.status === "stored_embedding_failed") {
+        toast.warning(
+          `${safeName} uploaded. Embeddings failed, so TF-IDF fallback is active.`
+        );
+      } else {
+        toast.success(`${safeName} uploaded. TF-IDF retrieval is active.`);
       }
-      const result = await api.uploadContextFile(projectId, file);
-      toast.success(`${result.filename} uploaded`);
+      onFileUploaded?.();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Upload failed");
     } finally {
+      setIsUploading(false);
       e.target.value = "";
     }
   };
 
   return (
     <div className="w-full">
-      {/* Desktop: Split panel layout, Mobile: Stacked */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6">
-        {/* Left Panel - Input Form */}
-        <motion.div
-          initial={{ opacity: 0, x: -20 }}
-          animate={{ opacity: 1, x: 0 }}
-          className="space-y-4 sm:space-y-6"
-        >
-          <div className="glass-strong rounded-xl p-4 sm:p-6 space-y-4 sm:space-y-6">
-            <div className="flex items-center justify-between gap-2 sm:gap-3">
-              <div className="p-1.5 sm:p-2 rounded-lg bg-linear-to-br from-purple-500 to-pink-500">
-                <Sparkles className="h-4 w-4 sm:h-5 sm:w-5 text-white" />
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 lg:gap-6 items-start">
+        {/* Left Column — Input Form */}
+        <div className="space-y-5">
+          <div className="slush-card-lg bg-white border border-black rounded-[28px] p-5 sm:p-7 space-y-5">
+            <div className="flex items-start justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-3 min-w-0">
+                <span className="w-11 h-11 rounded-2xl border border-black bg-[#ffd731] flex items-center justify-center shrink-0">
+                  <Sparkles className="h-5 w-5 text-black" aria-hidden="true" />
+                </span>
+                <div className="min-w-0">
+                  <h2 className="text-lg sm:text-xl font-bold text-black leading-tight">
+                    Optimize Your Prompt
+                  </h2>
+                  <p className="text-sm text-black/70">
+                    Rubric scoring and project-aware rewrites
+                  </p>
+                </div>
               </div>
-              <div className="flex-1">
-                <h2 className="text-lg sm:text-xl font-bold">
-                  Optimize Your Prompt
-                </h2>
-                <p className="text-xs sm:text-sm text-muted-foreground">
-                  Get AI-powered improvements
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
+
+              <div className="flex items-center">
                 <input
+                  ref={headerFileInputRef}
                   id="prompt-header-upload"
                   type="file"
+                  aria-label="Upload context file for active project"
                   className="hidden"
-                  accept="image/*,.pdf,.txt,.md,.doc,.docx"
+                  accept={SUPPORTED_FILE_ACCEPT}
                   onChange={handleHeaderFileChange}
                 />
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="gap-2 border-white/10 hover:bg-white/5"
+                <button
+                  type="button"
                   onClick={triggerHeaderUpload}
-                  disabled={isLoaded && !isSignedIn}
+                  disabled={(isLoaded && !isSignedIn) || isUploading}
+                  title={
+                    !isSignedIn
+                      ? "Sign in to upload context files"
+                      : !projectId
+                      ? "Select a project in the Projects tab first"
+                      : "Upload a context file to the active project"
+                  }
+                  className="slush-ghost min-h-[44px] inline-flex items-center gap-2 rounded-full border border-black bg-white px-4 text-xs sm:text-sm font-semibold text-black hover:bg-[#e9e9e9] disabled:opacity-55 transition-colors whitespace-nowrap cursor-pointer"
                 >
-                  <UploadIcon className="h-4 w-4" />
-                  <span className="hidden sm:inline">
-                    {isSignedIn ? "Add Context" : "Sign in to add context"}
+                  {isUploading ? (
+                    <Loader2
+                      className="h-4 w-4 animate-spin shrink-0"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <UploadIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>
+                    {!isSignedIn
+                      ? "Sign in to upload"
+                      : isUploading
+                      ? "Uploading..."
+                      : "Add Context"}
                   </span>
-                  <span className="sm:hidden">
-                    {isSignedIn ? "Upload" : "Sign in"}
-                  </span>
-                </Button>
+                </button>
               </div>
             </div>
 
-            <form onSubmit={handleSubmit} className="space-y-4 sm:space-y-5">
+            <form
+              onSubmit={handleSubmit}
+              noValidate
+              className="space-y-5"
+            >
               {/* Goal Input */}
-              <div className="space-y-1.5 sm:space-y-2">
-                <Label
-                  htmlFor="goal"
-                  className="text-xs sm:text-sm font-medium"
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="optimizer-goal"
+                  className="block text-sm font-semibold text-black"
                 >
                   What do you want to achieve?
-                </Label>
-                <Input
-                  id="goal"
-                  placeholder="e.g., Generate a Python function to parse JSON"
+                </label>
+                <input
+                  id="optimizer-goal"
+                  type="text"
+                  placeholder="e.g., Generate a Python function to parse JSON safely"
                   value={goal}
-                  onChange={(e) => setGoal(e.target.value)}
+                  maxLength={1000}
+                  onChange={(e) => {
+                    setGoal(e.target.value);
+                    if (goalError && e.target.value.trim()) {
+                      setGoalError(null);
+                    }
+                  }}
                   disabled={isLoading}
-                  className="bg-background/50 border-white/10 focus:border-primary/50 transition-colors text-sm"
+                  aria-invalid={goalError ? true : undefined}
+                  aria-describedby={goalError ? "optimizer-goal-error" : undefined}
+                  className="slush-field w-full min-h-[44px] rounded-full border border-black bg-white px-4 py-2.5 text-base text-black placeholder:text-black/45 focus-visible:outline-2 focus-visible:outline-black focus-visible:outline-offset-2 disabled:opacity-60"
                 />
+                {goalError && (
+                  <p
+                    id="optimizer-goal-error"
+                    role="alert"
+                    className="flex items-center gap-2 text-xs font-semibold text-black pt-0.5"
+                  >
+                    <span className="inline-flex items-center justify-center w-5 h-5 rounded-full border border-black bg-[#fb4903] shrink-0">
+                      <AlertCircle
+                        className="w-3.5 h-3.5 text-black"
+                        aria-hidden="true"
+                      />
+                    </span>
+                    <span>{goalError}</span>
+                  </p>
+                )}
               </div>
 
               {/* Prompt Input */}
-              <div className="space-y-1.5 sm:space-y-2">
-                <Label
-                  htmlFor="prompt"
-                  className="text-xs sm:text-sm font-medium"
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="optimizer-prompt"
+                  className="block text-sm font-semibold text-black"
                 >
                   Your Prompt
-                </Label>
-                <Textarea
-                  id="prompt"
+                </label>
+                <textarea
+                  id="optimizer-prompt"
                   placeholder="Enter the prompt you want to optimize..."
                   value={prompt}
-                  onChange={(e) => setPrompt(e.target.value)}
+                  maxLength={10000}
+                  onChange={(e) => {
+                    setPrompt(e.target.value);
+                    if (promptError && e.target.value.trim()) {
+                      setPromptError(null);
+                    }
+                  }}
                   disabled={isLoading}
-                  className="min-h-40 sm:min-h-48 resize-y bg-background/50 border-white/10 focus:border-primary/50 transition-colors text-sm"
+                  aria-invalid={promptError ? true : undefined}
+                  aria-describedby={
+                    promptError ? "optimizer-prompt-error" : "optimizer-prompt-hint"
+                  }
+                  className="slush-field w-full min-h-44 rounded-[22px] border border-black bg-white px-4 py-3 text-base text-black placeholder:text-black/45 resize-y focus-visible:outline-2 focus-visible:outline-black focus-visible:outline-offset-2 disabled:opacity-60"
                 />
-                <div className="flex items-center justify-between">
-                  <p className="text-xs text-muted-foreground">
-                    {prompt.length} characters
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <p
+                    id="optimizer-prompt-hint"
+                    className="text-xs font-medium text-black/65 tabular-nums"
+                  >
+                    {prompt.length.toLocaleString()} / 10,000 characters
                   </p>
-                  {prompt.length > 0 && (
-                    <motion.div
-                      initial={{ opacity: 0, scale: 0.8 }}
-                      animate={{ opacity: 1, scale: 1 }}
-                      className="text-xs text-primary"
-                    >
-                      Looking good! ✨
-                    </motion.div>
+                  {prompt.trim().length > 0 && goal.trim().length > 0 && (
+                    <span className="slush-badge inline-flex items-center rounded-full border border-black bg-[#ffd731] px-2.5 py-0.5 text-xs font-bold text-black">
+                      Ready
+                    </span>
                   )}
                 </div>
+                {promptError && (
+                  <p
+                    id="optimizer-prompt-error"
+                    role="alert"
+                    className="flex items-center gap-2 text-xs font-semibold text-black pt-0.5"
+                  >
+                    <span className="inline-flex items-center justify-center w-5 h-5 rounded-full border border-black bg-[#fb4903] shrink-0">
+                      <AlertCircle
+                        className="w-3.5 h-3.5 text-black"
+                        aria-hidden="true"
+                      />
+                    </span>
+                    <span>{promptError}</span>
+                  </p>
+                )}
               </div>
 
               {/* Agent Selection */}
@@ -204,116 +330,102 @@ export function PromptOptimizer({ projectId, onResult }: PromptOptimizerProps) {
               />
 
               {/* Action Buttons */}
-              <div className="flex gap-2 sm:gap-3 pt-2">
-                <Button
+              <div className="flex flex-col xs:flex-row gap-3 pt-1">
+                <button
                   type="submit"
-                  disabled={isLoading || !prompt.trim() || !goal.trim()}
-                  className="flex-1 gap-2 gradient-primary text-white border-0 shadow-lg shadow-primary/25 hover:shadow-primary/40 transition-shadow text-sm sm:text-base"
-                  size="lg"
+                  disabled={isLoading}
+                  className="slush-cta flex-1 min-h-[48px] inline-flex items-center justify-center gap-2 rounded-full border border-black bg-black px-6 py-3 text-sm sm:text-base font-semibold text-white hover:bg-black/85 disabled:opacity-55 transition-colors whitespace-nowrap cursor-pointer"
                 >
                   {isLoading ? (
                     <>
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                      <span className="hidden xs:inline">Optimizing...</span>
-                      <span className="xs:hidden">...</span>
+                      <Loader2
+                        className="h-4 w-4 animate-spin shrink-0"
+                        aria-hidden="true"
+                      />
+                      <span>Optimizing...</span>
                     </>
                   ) : (
                     <>
-                      <Send className="h-4 w-4" />
-                      <span className="hidden xs:inline">Optimize Prompt</span>
-                      <span className="xs:hidden">Optimize</span>
+                      <Send className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      <span>Optimize Prompt</span>
                     </>
                   )}
-                </Button>
-                <Button
+                </button>
+                <button
                   type="button"
-                  variant="outline"
                   onClick={handleClear}
                   disabled={isLoading}
-                  className="border-white/10 hover:bg-white/5 text-sm"
-                  size="lg"
+                  className="slush-ghost min-h-[48px] inline-flex items-center justify-center rounded-full border border-black bg-white px-6 py-3 text-sm sm:text-base font-semibold text-black hover:bg-[#e9e9e9] disabled:opacity-55 transition-colors whitespace-nowrap cursor-pointer"
                 >
                   Clear
-                </Button>
+                </button>
               </div>
             </form>
           </div>
 
-          {/* Score Card - appears below form after optimization */}
-          <AnimatePresence>
-            {result && (
-              <motion.div
-                initial={{ opacity: 0, y: 20 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -20 }}
-                className="glass-strong rounded-xl p-4 sm:p-6 flex flex-col items-center"
-              >
-                <ScoreIndicator score={result.score} size="lg" />
-              </motion.div>
-            )}
-          </AnimatePresence>
-        </motion.div>
+          {/* Score Sticker Card */}
+          {result && !result.error && (
+            <div className="slush-card bg-white border border-black rounded-[28px] p-6 flex flex-col items-center">
+              <ScoreIndicator score={result.score} size="lg" />
+            </div>
+          )}
+        </div>
 
-        {/* Right Panel - Results */}
-        <div className="min-h-72 sm:min-h-96">
-          <AnimatePresence mode="wait">
-            {isLoading ? (
-              <motion.div
-                key="loading"
-                initial={{ opacity: 0, scale: 0.9 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.9 }}
-                className="glass-strong rounded-xl p-6 sm:p-8 h-full flex flex-col items-center justify-center gap-4 sm:gap-6"
-              >
-                <div className="relative">
-                  <div className="absolute inset-0 bg-linear-to-r from-purple-500 to-pink-500 blur-2xl opacity-50 animate-pulse" />
-                  <Loader2 className="h-12 w-12 sm:h-16 sm:w-16 animate-spin text-primary relative" />
-                </div>
-                <div className="text-center space-y-1 sm:space-y-2">
-                  <h3 className="text-base sm:text-lg font-semibold">
-                    Analyzing your prompt...
-                  </h3>
-                  <p className="text-xs sm:text-sm text-muted-foreground">
-                    Our AI experts are working their magic
-                  </p>
-                </div>
-              </motion.div>
-            ) : result ? (
-              <motion.div
-                key="results"
-                initial={{ opacity: 0, x: 20 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: -20 }}
-              >
-                {/* Result Details */}
-                <ResultPanel result={result} />
-              </motion.div>
-            ) : (
-              <motion.div
-                key="empty"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                className="glass rounded-xl p-6 sm:p-8 h-full flex flex-col items-center justify-center text-center gap-3 sm:gap-4"
-              >
-                <div className="mesh-gradient absolute inset-0 rounded-xl opacity-30" />
-                <div className="relative space-y-3 sm:space-y-4">
-                  <div className="w-16 h-16 sm:w-20 sm:h-20 mx-auto rounded-full bg-linear-to-br from-purple-500/20 to-pink-500/20 flex items-center justify-center">
-                    <Sparkles className="w-8 h-8 sm:w-10 sm:h-10 text-primary" />
-                  </div>
-                  <div className="space-y-1 sm:space-y-2">
-                    <h3 className="text-lg sm:text-xl font-semibold">
-                      Ready to optimize?
-                    </h3>
-                    <p className="text-xs sm:text-sm text-muted-foreground max-w-md">
-                      Enter your prompt and let our AI experts analyze and
-                      improve it for you.
-                    </p>
-                  </div>
-                </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
+        {/* Right Column — Results / Loading Skeleton / Empty */}
+        <div className="min-h-80">
+          {isLoading ? (
+            <div
+              className="slush-card-lg bg-[#dceeff] border border-black rounded-[28px] p-5 sm:p-7 space-y-5"
+              role="status"
+              aria-live="polite"
+              aria-label="Analyzing your prompt"
+            >
+              <div className="space-y-1">
+                <p className="text-base font-bold text-black">
+                  Analyzing your prompt...
+                </p>
+                <p className="text-sm text-black/70">
+                  Routing to the best expert agent and scoring your rubric.
+                </p>
+              </div>
+              <div className="flex gap-2">
+                <div className="slush-skeleton h-8 w-28 rounded-full bg-[#e9e9e9] border border-black/15" />
+                <div className="slush-skeleton h-8 w-24 rounded-full bg-[#e9e9e9] border border-black/15" />
+              </div>
+              <div className="slush-card bg-white border border-black rounded-[24px] p-5 space-y-3">
+                <div className="slush-skeleton h-9 w-44 rounded-full bg-[#e9e9e9]" />
+                <div className="slush-skeleton h-4 w-full rounded-full bg-[#e9e9e9]" />
+                <div className="slush-skeleton h-4 w-11/12 rounded-full bg-[#e9e9e9]" />
+                <div className="slush-skeleton h-4 w-4/5 rounded-full bg-[#e9e9e9]" />
+                <div className="slush-skeleton h-4 w-3/4 rounded-full bg-[#e9e9e9]" />
+              </div>
+              <div className="slush-card bg-white border border-black rounded-[24px] p-5 space-y-3">
+                <div className="slush-skeleton h-4 w-36 rounded-full bg-[#e9e9e9]" />
+                <div className="slush-skeleton h-3 w-full rounded-full bg-[#e9e9e9]" />
+                <div className="slush-skeleton h-3 w-5/6 rounded-full bg-[#e9e9e9]" />
+              </div>
+            </div>
+          ) : result ? (
+            <div className="slush-card-lg bg-[#dceeff] border border-black rounded-[28px] p-4 sm:p-6">
+              <ResultPanel result={result} />
+            </div>
+          ) : (
+            <div className="slush-card-lg bg-[#dceeff] border border-black rounded-[28px] p-8 sm:p-10 min-h-80 flex flex-col items-center justify-center text-center gap-4">
+              <span className="w-16 h-16 rounded-full border border-black bg-white flex items-center justify-center">
+                <Sparkles className="w-8 h-8 text-black" aria-hidden="true" />
+              </span>
+              <div className="space-y-1.5 max-w-sm">
+                <h3 className="text-xl font-bold text-black">
+                  Ready to optimize?
+                </h3>
+                <p className="text-sm text-black/75 leading-relaxed">
+                  Add your goal and prompt on the left to get a rubric score,
+                  expert feedback, and a rewritten version grounded in your
+                  project files.
+                </p>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </div>
