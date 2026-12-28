@@ -71,7 +71,7 @@ export function Footer() {
         </nav>
 
         <p className="text-tier-caption text-[#000000]/70">
-          Instant structural checks run with no model tokens. Verify live outputs anytime in Compare &amp; Test.
+          Instant structural checks run with no AI calls. Verify live outputs anytime in Compare &amp; Test.
         </p>
       </div>
     </footer>

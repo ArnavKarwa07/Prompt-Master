@@ -754,15 +754,15 @@ export function ToolkitWorkbench() {
                       No Revision Yet
                     </p>
                     <p className="text-tier-small text-[#000000]/80 max-w-sm">
-                      Configure a free LLM key such as Google Gemini (
-                      <code className="font-mono font-bold">gemini-2.5-flash</code>)
+                      Connect an AI model such as Google Gemini (
+                      <code className="font-mono font-bold">gemini-3.5-flash-lite</code>)
                       and click <strong>Improve (LLM)</strong>.
                     </p>
                     <Link
                       href="/integrations#providers"
                       className="slush-cta px-5 text-[0.75rem] uppercase mt-1"
                     >
-                      Set up free LLM API
+                      Set up AI model
                       <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
                     </Link>
                   </div>

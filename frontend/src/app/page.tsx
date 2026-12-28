@@ -226,7 +226,7 @@ export default function Home() {
 
             {/* Asymmetric 12-Column Collage */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
-              {/* Signature Split #5c4ade Voltage Violet QR-style UPLOAD FILES Card */}
+              {/* Signature Split #5c4ade Voltage Violet UPLOAD FILES Card */}
               <Link
                 href="/dashboard"
                 className="group lg:col-span-7 slush-card-lg bg-[#5c4ade] text-[#ffffff] overflow-hidden grid grid-cols-1 sm:grid-cols-12 transition-transform hover:-translate-y-0.5"

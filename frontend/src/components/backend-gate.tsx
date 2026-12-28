@@ -11,7 +11,8 @@ const HEALTH_URL = `${RAW_API_BASE_URL.replace(/\/+$/, "").replace(
   ""
 )}/health`;
 
-const FETCH_TIMEOUT_MS = 6_000;
+const FETCH_TIMEOUT_MS = 20_000;
+const COLD_START_RETRY_DELAY_MS = 3_000;
 
 type BackendStatus = "checking" | "ready" | "offline";
 
@@ -28,8 +29,8 @@ async function pingHealth(): Promise<void> {
 
 /**
  * Non-blocking backend probe: renders the app immediately so users are never
- * trapped on a splash screen, and displays a crisp Slush banner only if the API
- * cannot be reached.
+ * trapped on a splash screen, retries once silently for cold starts, and shows
+ * a crisp Slush banner only if the API still cannot be reached.
  */
 export function BackendGate({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<BackendStatus>("checking");
@@ -39,18 +40,29 @@ export function BackendGate({ children }: { children: ReactNode }) {
   useEffect(() => {
     mountedRef.current = true;
     let active = true;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
     pingHealth()
       .then(() => {
         if (active && mountedRef.current) setStatus("ready");
       })
       .catch(() => {
-        if (active && mountedRef.current) setStatus("offline");
+        if (!active || !mountedRef.current) return;
+        retryTimer = setTimeout(() => {
+          pingHealth()
+            .then(() => {
+              if (active && mountedRef.current) setStatus("ready");
+            })
+            .catch(() => {
+              if (active && mountedRef.current) setStatus("offline");
+            });
+        }, COLD_START_RETRY_DELAY_MS);
       });
 
     return () => {
       active = false;
       mountedRef.current = false;
+      if (retryTimer !== null) clearTimeout(retryTimer);
     };
   }, []);
 
