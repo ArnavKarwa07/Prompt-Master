@@ -28,6 +28,7 @@ web = [
     "uvicorn[standard]==0.32.1",
     "python-multipart==0.0.37",
     "python-dotenv==1.2.5",
+    "langgraph==0.2.55",
     "slowapi==0.1.9",
     "supabase==2.34.3",
     "pgvector==0.3.6",

@@ -376,9 +376,10 @@ def test_toolkit_read_routes_have_rate_limit_decorators():
 # ============ 5. Architecture & Dependency Parity Checks ============
 
 
-def test_zero_langchain_or_langgraph_imports_in_runtime_code():
-    banned = {"langchain", "langgraph", "langchain_groq", "langchain_openai", "langchain_community", "langchain_core"}
+def test_langgraph_active_and_legacy_langchain_wrappers_retired():
+    banned = {"langchain", "langchain_groq", "langchain_openai", "langchain_community", "langchain_core"}
     violations: list[str] = []
+    langgraph_found = False
     for pkg in ("app", "promptmaster"):
         for py_file in (BACKEND_ROOT / pkg).rglob("*.py"):
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
@@ -388,11 +389,22 @@ def test_zero_langchain_or_langgraph_imports_in_runtime_code():
                         top = alias.name.split(".")[0]
                         if top in banned:
                             violations.append(f"{py_file.relative_to(BACKEND_ROOT)}:{node.lineno} import {alias.name}")
+                        if top == "langgraph":
+                            langgraph_found = True
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     top = node.module.split(".")[0]
                     if top in banned:
                         violations.append(f"{py_file.relative_to(BACKEND_ROOT)}:{node.lineno} from {node.module}")
+                    if top == "langgraph":
+                        langgraph_found = True
     assert violations == []
+    assert langgraph_found is True
+
+    from app.graph import build_graph, get_graph
+
+    graph = build_graph()
+    assert set(graph.nodes) >= {"supervisor", "rag", "coding_agent", "creative_agent", "analyst_agent", "general_agent"}
+    assert get_graph() is not None
 
 
 def test_pyproject_and_requirements_version_parity():
@@ -409,9 +421,10 @@ def test_pyproject_and_requirements_version_parity():
         name, ver = normalize(line)
         req_map[name] = ver
 
-    # Retired packages must stay absent
-    for retired in ("langchain", "langgraph", "langchain-groq", "langchain-openai", "langchain-community"):
+    # Retired LangChain wrapper packages must stay absent; standalone langgraph is kept
+    for retired in ("langchain", "langchain-groq", "langchain-openai", "langchain-community"):
         assert retired not in req_map
+    assert "langgraph" in req_map
 
     pyproject = tomllib.loads((BACKEND_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     py_specs: list[str] = list(pyproject["project"]["dependencies"])
@@ -428,6 +441,7 @@ def test_pyproject_and_requirements_version_parity():
         "uvicorn",
         "python-multipart",
         "python-dotenv",
+        "langgraph",
         "mcp",
         "sse-starlette",
         "supabase",

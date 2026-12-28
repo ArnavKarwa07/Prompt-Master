@@ -44,7 +44,7 @@ async def optimize_prompt(
     user: Optional[ClerkUser] = Depends(get_optional_user),
     supabase: Optional[SupabaseService] = Depends(get_optional_supabase_service),
 ):
-    """Optimize a prompt using the multi-agent optimization workflow.
+    """Optimize a prompt using the multi-agent LangGraph StateGraph workflow.
 
     - **Guest Mode**: No authentication or database required; results are not stored.
     - **Authenticated Mode**: Optionally grounds with project files and saves history.

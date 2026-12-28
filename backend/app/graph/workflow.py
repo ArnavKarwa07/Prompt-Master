@@ -1,9 +1,12 @@
 """
-Prompt Optimization Orchestrator
-Sequential async workflow running Supervisor -> RAG -> specialized Agent
-powered directly by ``promptmaster.providers``.
+LangGraph Workflow
+Defines the multi-agent prompt optimization StateGraph with supervisor routing,
+RAG context retrieval, and conditional agent dispatch powered directly by
+``promptmaster.providers``.
 """
 from typing import Optional, TypedDict
+
+from langgraph.graph import END, StateGraph
 
 from app.agents import AGENT_REGISTRY, AgentState, get_agent
 from app.graph.rag_node import get_rag_node
@@ -174,6 +177,42 @@ def route_to_agent(state: GraphState) -> str:
     return f"{agent}_agent"
 
 
+def build_graph() -> StateGraph:
+    """Build the multi-agent prompt optimization LangGraph StateGraph.
+
+    Flow: supervisor -> rag -> conditional_edge(coding|creative|analyst|general) -> END
+    """
+    workflow = StateGraph(GraphState)
+
+    workflow.add_node("supervisor", supervisor_node)
+    workflow.add_node("rag", rag_node)
+    for node_name, node_fn in _AGENT_NODES.items():
+        workflow.add_node(node_name, node_fn)
+
+    workflow.set_entry_point("supervisor")
+    workflow.add_edge("supervisor", "rag")
+    workflow.add_conditional_edges(
+        "rag",
+        route_to_agent,
+        {node_name: node_name for node_name in _AGENT_NODES},
+    )
+    for node_name in _AGENT_NODES:
+        workflow.add_edge(node_name, END)
+
+    return workflow
+
+
+_compiled_graph = None
+
+
+def get_graph():
+    """Return the compiled singleton LangGraph workflow."""
+    global _compiled_graph
+    if _compiled_graph is None:
+        _compiled_graph = build_graph().compile()
+    return _compiled_graph
+
+
 async def run_prompt_optimization(
     prompt: str,
     goal: str,
@@ -182,8 +221,8 @@ async def run_prompt_optimization(
     user_id: Optional[str] = None,
     project_id: Optional[str] = None,
 ) -> dict:
-    """Run the complete prompt optimization workflow: Supervisor -> RAG -> Agent."""
-    state: GraphState = {
+    """Run the complete LangGraph prompt optimization workflow."""
+    initial_state: GraphState = {
         "prompt": prompt,
         "goal": goal,
         "force_agent": force_agent,
@@ -207,10 +246,8 @@ async def run_prompt_optimization(
         "error_retry_after": None,
     }
 
-    state = await supervisor_node(state)
-    state = await rag_node(state)
-    target_node = _AGENT_NODES[route_to_agent(state)]
-    result = await target_node(state)
+    graph = get_graph()
+    result = await graph.ainvoke(initial_state)
 
     return {
         "prompt": result["prompt"],

@@ -9,6 +9,9 @@ python-dotenv==1.2.5
 mcp==2.4.1
 sse-starlette==3.0.3
 
+# Multi-agent orchestration (standalone LangGraph StateGraph; uses promptmaster.providers)
+langgraph==0.2.55
+
 # Supabase (optional; only required for authenticated web workspace features)
 supabase==2.34.3
 pgvector==0.3.6
